@@ -619,7 +619,7 @@ class Session:
     def feed_early(self, payload):
         if self.early is None:
             try:
-                if not early_enabled(self.cfg):
+                if self.cfg.local_voice_normalize or not early_enabled(self.cfg):
                     return
                 self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
             except Exception:
@@ -667,7 +667,14 @@ class Session:
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 if heard_speech(pcm, 24000):
-                    text = await (make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if local_request else self.transcribe(pcm))
+                    if self.cfg.local_voice_normalize and not local_request:
+                        # Explicit PTT shares the two final recognizers and restoration.
+                        voice = LocalConversation(make_stt(self.cfg.stt, self.cfg), self.cfg,
+                                                  self.local_voice_partial, self.local_voice_partial,
+                                                  self.local_voice_error)
+                        text = await voice.recognize(pcm)
+                    else:
+                        text = await (make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if local_request else self.transcribe(pcm))
                 else:
                     text = ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
@@ -1476,7 +1483,7 @@ class Session:
             stt = make_stt(self.cfg.stt, self.cfg)
             self.local_voice = LocalConversation(
                 stt, self.cfg, self.local_voice_partial,
-                lambda pcm: self.listen(pcm, local_request=True),
+                lambda pcm, text=None: self.listen(pcm, transcript=text, local_request=True),
                 self.local_voice_error,
             )
         except (ValueError, RuntimeError) as exc:

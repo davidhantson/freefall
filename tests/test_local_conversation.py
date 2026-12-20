@@ -5,9 +5,9 @@ import os
 import struct
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
-from freefall.audio.local_conversation import LocalConversation, RATE
+from freefall.audio.local_conversation import LocalConversation, RATE, STREAM_RATE, pcm16_16k, normalize_transcript
 
 
 def chunk(level):
@@ -78,6 +78,27 @@ class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(finals)
         await voice.close()
 
+    async def test_agreement_skips_model_call(self):
+        self.assertEqual(await normalize_transcript(None, "Open Gmail.", "open gmail"), "Open Gmail.")
+
+    async def test_normalization_uses_existing_planner_without_reasoning(self):
+        import httpx
+        cfg = SimpleNamespace(provider="openai-compatible:existing-model", api_key=lambda _: "test-key",
+                              base_url=lambda _: "http://127.0.0.1:10001/v1", local_voice_hotwords="Gmail,Microsoft Edge")
+        seen = []
+        def handler(request):
+            seen.append(json.loads(request.content))
+            self.assertEqual(request.headers["Authorization"], "Bearer test-key")
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            return httpx.Response(200, json={"choices":[{"message":{"content":"Open Gmail in Microsoft Edge"}}]})
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with patch("httpx.AsyncClient", return_value=client):
+            result = await normalize_transcript(cfg, "Open je mail in Microsoft Etch", "Open Gmail in Microsoft Edge")
+        self.assertEqual(result, "Open Gmail in Microsoft Edge")
+        self.assertEqual(seen[0]["model"], "existing-model")
+        self.assertFalse(seen[0]["chat_template_kwargs"]["enable_thinking"])
+        self.assertFalse(seen[0]["strata_checkpoint"])
+
     async def test_native_websocket_sends_suffixes_not_replayed_prefixes(self):
         from websockets.asyncio.server import serve
 
@@ -88,7 +109,8 @@ class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
         async def server(ws):
             await ws.send(json.dumps({"type": "session.created"}))
             update = json.loads(await ws.recv())
-            self.assertEqual(update["session"]["sample_rate"], RATE)
+            self.assertEqual(update["session"]["sample_rate"], STREAM_RATE)
+            self.assertEqual(update["session"]["language"], "nl-NL")
             await ws.send(json.dumps({"type": "session.updated"}))
             async for msg in ws:
                 if isinstance(msg, bytes):
@@ -100,6 +122,7 @@ class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
                         }))
                 else:
                     self.assertEqual(json.loads(msg)["type"], "input_audio_buffer.commit")
+                    await ws.send(json.dumps({"type": "conversation.item.input_audio_transcription.completed", "transcript": "Open Gmail in Microsoft Edge"}))
                     await ws.send(json.dumps({"type": "input_audio_buffer.committed"}))
                     committed.set()
                     return
@@ -107,9 +130,9 @@ class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
         async def partial(text):
             partials.append(text)
 
-        async def completed(pcm):
+        async def completed(pcm, text):
             await committed.wait()
-            finals.append(pcm)
+            finals.append((pcm, text))
 
         async def error(message):
             errors.append(message)
@@ -118,17 +141,20 @@ class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
             port = listener.sockets[0].getsockname()[1]
             with patch.dict(os.environ, {"FREEFALL_LOCAL_VOICE_STREAM_API_KEY": "test-key"}):
                 voice = LocalConversation(FakeSTT(), SimpleNamespace(
-                    partial_every_s=1, local_voice_stream_url=f"ws://127.0.0.1:{port}/v1/audio/transcriptions/realtime"),
+                    partial_every_s=1, local_voice_normalize=True, stt_language="nl", local_voice_stream_url=f"ws://127.0.0.1:{port}/v1/audio/transcriptions/realtime"),
                     partial, completed, error)
             await feed(voice, 0, 8)
             await feed(voice, 8000, 8)
             await until(lambda: partials)
             self.assertEqual(partials, ["open"])
             self.assertFalse(finals)
-            await feed(voice, 8000, 8)
-            await feed(voice, 0, 14)
-            await until(lambda: finals)
-            self.assertEqual(bytes(received), finals[0])
+            with patch("freefall.audio.local_conversation.normalize_transcript", new_callable=AsyncMock, return_value="Open Gmail in Microsoft Edge") as normalize:
+                await feed(voice, 8000, 8)
+                await feed(voice, 0, 14)
+                await until(lambda: finals)
+                normalize.assert_awaited_once_with(voice.cfg, "partial", "Open Gmail in Microsoft Edge")
+            self.assertEqual(bytes(received), pcm16_16k(finals[0][0]))
+            self.assertEqual(finals[0][1], "Open Gmail in Microsoft Edge")
             self.assertFalse(errors)
             await voice.close()
 

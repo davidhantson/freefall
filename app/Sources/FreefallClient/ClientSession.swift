@@ -951,9 +951,14 @@ public final class ClientSession {
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
+                let wasLocal = live?.provider == "local-voice" || l.provider == "local-voice"
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
-                overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                if !l.on && wasLocal {
+                    overlay?.model.set(state: .idle, text: "")
+                } else {
+                    overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
             }

@@ -1374,11 +1374,13 @@ final class AppState: ObservableObject {
         live = false
         localVoice = false
         liveDetail = nil
+        spokenTranscript = ""
+        transcriptFinal = false
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
-        overlay.model.set(state: .idle)
+        overlay.model.set(state: .idle, text: "")
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
@@ -1536,6 +1538,11 @@ final class AppState: ObservableObject {
 
     func taskUpdated(_ t: TaskUpdated) {
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        if (t.state == "done" || t.state == "stopped") && transcriptFinal {
+            spokenTranscript = ""
+            transcriptFinal = false
+            overlay.model.set(state: overlay.model.state, text: "")
+        }
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {

@@ -107,6 +107,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "stt_early",
         "local_voice_enabled",
         "local_voice_stream_url",
+        "local_voice_normalize",
+        "local_voice_hotwords",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -267,6 +269,8 @@ class Config:
     # Opt-in continuous conversation with the configured STT and planner.
     local_voice_enabled: bool = False
     local_voice_stream_url: str = ""  # optional native PCM WebSocket, no key in config
+    local_voice_normalize: bool = False  # combine independent final STT hypotheses via the planner
+    local_voice_hotwords: str = ""  # comma separated optional streaming speech hints
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
