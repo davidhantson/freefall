@@ -81,6 +81,47 @@ class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_agreement_skips_model_call(self):
         self.assertEqual(await normalize_transcript(None, "Open Gmail.", "open gmail"), "Open Gmail.")
 
+    async def test_noise_tags_cannot_override_valid_second_recognizer(self):
+        self.assertEqual(await normalize_transcript(None, "[BLANK_AUDIO]", "Open Gmail"), "Open Gmail")
+        self.assertEqual(await normalize_transcript(None, "Open Gmail", "(silence)"), "Open Gmail")
+
+    async def test_empty_stream_final_keeps_current_committed_hypothesis(self):
+        from websockets.asyncio.server import serve
+        async def server(ws):
+            await ws.send(json.dumps({"type":"session.created"}))
+            await ws.recv()
+            await ws.send(json.dumps({"type":"session.updated"}))
+            async for msg in ws:
+                if isinstance(msg, bytes):
+                    await ws.send(json.dumps({"type":"conversation.item.input_audio_transcription.delta", "transcript":"Open Gmail"}))
+                else:
+                    await ws.send(json.dumps({"type":"conversation.item.input_audio_transcription.completed", "transcript":""}))
+                    return
+        class BlankSTT:
+            async def transcribe(self, pcm, rate): return "[BLANK_AUDIO]"
+        errors, partials = [], []
+        async def partial(text): partials.append(text)
+        async def error(message): errors.append(message)
+        async with serve(server, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            with patch.dict(os.environ, {"FREEFALL_LOCAL_VOICE_STREAM_API_KEY":"test"}):
+                v = LocalConversation(BlankSTT(), SimpleNamespace(partial_every_s=.2, local_voice_normalize=True,
+                    local_voice_stream_url=f"ws://127.0.0.1:{port}"), partial, partial, error)
+            self.assertEqual(await v.recognize(chunk(8000)), "Open Gmail")
+            self.assertFalse(errors)
+
+    async def test_failed_stream_does_not_discard_successful_primary(self):
+        async def partial(text): pass
+        errors = []
+        async def error(message): errors.append(message)
+        with patch.dict(os.environ, {"FREEFALL_LOCAL_VOICE_STREAM_API_KEY":"test"}):
+            v = LocalConversation(FakeSTT(), SimpleNamespace(partial_every_s=.2, local_voice_normalize=True,
+                local_voice_stream_url="ws://127.0.0.1:1"), partial, partial, error)
+        async def failed_stream(queue): raise RuntimeError("disconnected")
+        with patch.object(v, "_stream", side_effect=failed_stream):
+            self.assertEqual(await v.recognize(chunk(8000)), "partial")
+        self.assertFalse(errors)
+
     async def test_normalization_uses_existing_planner_without_reasoning(self):
         import httpx
         cfg = SimpleNamespace(provider="openai-compatible:existing-model", api_key=lambda _: "test-key",

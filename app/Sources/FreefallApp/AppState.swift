@@ -999,6 +999,7 @@ final class AppState: ObservableObject {
             let lost = self.status == .connected || self.reconnectAttempt > 0
             self.status = .unreachable(why)
             self.failPending(why)
+            self.clearVoiceTranscript()
             if self.live { self.endLive(notify: false) }
             if lost { self.recover(after: why) }
         }
@@ -1016,7 +1017,11 @@ final class AppState: ObservableObject {
             self?.demoSaid = text
             self?.showAnswer(text)
         }
-        s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
+        s.events.label = { [weak self] l in
+            guard let self else { return }
+            self.label = BuddyState(label: l.label)
+            if l.label == "Paused" || l.label == "Listening" { self.clearVoiceTranscript() }
+        }
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
@@ -1026,6 +1031,7 @@ final class AppState: ObservableObject {
             self?.commandDone(c, out)
         }
         s.events.error = { [weak self] e in
+            if e.code.hasPrefix("audio") { self?.clearVoiceTranscript() }
             if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
             // The overlay shows the short line (ClientSession); when that
             // line could not say it all, the card has the whole reason.
@@ -1183,7 +1189,14 @@ final class AppState: ObservableObject {
         connect()
     }
 
+    private func clearVoiceTranscript() {
+        spokenTranscript = ""
+        transcriptFinal = false
+        overlay.model.clearTranscript()
+    }
+
     func stop() {
+        clearVoiceTranscript()
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
         cancelFirstLook("Stopped before it finished.")
@@ -1374,8 +1387,7 @@ final class AppState: ObservableObject {
         live = false
         localVoice = false
         liveDetail = nil
-        spokenTranscript = ""
-        transcriptFinal = false
+        clearVoiceTranscript()
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
@@ -1415,6 +1427,7 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        clearVoiceTranscript()
         session?.endAudio()
         overlay.model.set(state: .thinking)
     }
@@ -1538,11 +1551,7 @@ final class AppState: ObservableObject {
 
     func taskUpdated(_ t: TaskUpdated) {
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
-        if (t.state == "done" || t.state == "stopped") && transcriptFinal {
-            spokenTranscript = ""
-            transcriptFinal = false
-            overlay.model.set(state: overlay.model.state, text: "")
-        }
+        if t.state == "done" || t.state == "stopped" { clearVoiceTranscript() }
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {

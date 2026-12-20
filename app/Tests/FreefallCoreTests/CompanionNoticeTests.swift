@@ -2,6 +2,12 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct CompanionNoticeTests {
+    @Test func busyIsNotAnAudioRecognitionFailure() {
+        let notice = CompanionNotice.error(code: "audio_busy", message: "Task still working; say stop to interrupt")
+        #expect(notice.short == "Still working on the previous request")
+        let stream = CompanionNotice.error(code: "audio", message: "Live transcript unavailable; final recognition continues")
+        #expect(stream.short == "Speech recognition failed")
+    }
     @Test func shortLinesFitTheOverlayAndNeverCutAWord() {
         let long = "Task failed: ProviderError: HTTP 429 from generativelanguage.googleapis.com: RESOURCE_EXHAUSTED"
         let fit = CompanionNotice.fit(long)

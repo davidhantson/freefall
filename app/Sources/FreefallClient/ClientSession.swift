@@ -133,6 +133,7 @@ public final class ClientSession {
     public private(set) var stopped = false
     private var planning = false
     private var takeoverPending = false
+    private var acceptsVoiceTranscript = false
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
@@ -319,6 +320,8 @@ public final class ClientSession {
     }
 
     public func close() {
+        acceptsVoiceTranscript = false
+        overlay?.model.clearTranscript()
         stopped = true
         connection.onEvent = nil
         connection.onOpen = nil
@@ -562,6 +565,7 @@ public final class ClientSession {
     }
 
     func finishOnDevice(_ text: String, after e: ErrorEvent) {
+        guard acceptsVoiceTranscript, !stopped else { return }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -580,6 +584,8 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        acceptsVoiceTranscript = true
+        overlay?.model.clearTranscript()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -587,6 +593,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        overlay?.model.clearTranscript()
         talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
@@ -635,12 +642,16 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        acceptsVoiceTranscript = true
+        overlay?.model.clearTranscript()
         stopped = false
         tap?.resetKillSwitch()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
 
     public func stopLive() {
+        acceptsVoiceTranscript = false
+        overlay?.model.clearTranscript()
         send(EventType.liveStop, [String: String]())
         voice.flush()
     }
@@ -907,6 +918,7 @@ public final class ClientSession {
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
+                    overlay?.model.clearTranscript()
                     takeoverPending = false
                     halt(nack: nil)
                 }
@@ -944,6 +956,10 @@ public final class ClientSession {
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
+                if t.state == "done" || t.state == "stopped" {
+                    overlay?.model.clearTranscript()
+                    if live == nil { acceptsVoiceTranscript = false }
+                }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
                 events.task(t)
             }
@@ -953,7 +969,11 @@ public final class ClientSession {
             if let l = try? env.payload(LiveState.self) {
                 let wasLocal = live?.provider == "local-voice" || l.provider == "local-voice"
                 live = l.on ? l : nil
-                if !l.on { voice.flush() }
+                if !l.on {
+                    acceptsVoiceTranscript = false
+                    overlay?.model.clearTranscript()
+                    voice.flush()
+                }
                 if !l.on && wasLocal {
                     overlay?.model.set(state: .idle, text: "")
                 } else {
@@ -964,7 +984,10 @@ public final class ClientSession {
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
-                if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
+                if t.role == "user" {
+                    guard acceptsVoiceTranscript, !takeoverPending else { return }
+                    overlay?.model.transcript(t.text)
+                } else { overlay?.model.say(t.text) }
                 events.liveTranscript(t)
             }
         case EventType.liveActivity:
@@ -985,6 +1008,7 @@ public final class ClientSession {
                     }
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
+                if e.code.hasPrefix("audio") { overlay?.model.clearTranscript() }
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
                 events.error(e)
@@ -1362,6 +1386,8 @@ public final class ClientSession {
     }
 
     public func userStop() {
+        overlay?.model.clearTranscript()
+        if live == nil { acceptsVoiceTranscript = false }
         stopped = true
         halt(nack: .escape)
     }
@@ -1371,6 +1397,7 @@ public final class ClientSession {
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
+        if scope == .userInput || scope == .escape { overlay?.model.clearTranscript() }
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
         insertPending = false

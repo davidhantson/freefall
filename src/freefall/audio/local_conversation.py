@@ -15,6 +15,7 @@ import sys
 import logging
 
 from .vad import EnergyVAD
+from .utterance import clean_transcript
 
 RATE = 24000
 STREAM_RATE = 16000
@@ -37,7 +38,7 @@ def pcm16_16k(pcm):
 
 async def normalize_transcript(cfg, primary, secondary):
     """Compare independent STT hypotheses on the configured local planner endpoint."""
-    primary, secondary = primary.strip(), secondary.strip()
+    primary, secondary = clean_transcript(primary), clean_transcript(secondary)
     comparable = lambda t: ' '.join(t.strip().rstrip('.?!').casefold().split())
     if not primary or not secondary or comparable(primary) == comparable(secondary):
         return primary or secondary
@@ -61,7 +62,7 @@ async def normalize_transcript(cfg, primary, secondary):
             })
             response.raise_for_status()
             restored = response.json()['choices'][0]['message']['content'].strip()
-            return restored or primary
+            return clean_transcript(restored) or primary
     except Exception as exc:
         logging.getLogger(__name__).warning('Voice normalization failed: %s', type(exc).__name__)
         return primary
@@ -182,7 +183,9 @@ class LocalConversation:
                             if self.speaking and text:
                                 await self.partial(text)
                         if kind == "conversation.item.input_audio_transcription.completed":
-                            text = event.get("transcript", text)
+                            # An empty final cannot erase a nonempty hypothesis from
+                            # this committed audio turn. Never reuse text across turns.
+                            text = clean_transcript(event.get("transcript", "")) or clean_transcript(text)
                             if text:
                                 await self.partial(text)
                             return text
@@ -196,8 +199,11 @@ class LocalConversation:
                 return result.result()
         except asyncio.CancelledError:
             raise
-        except Exception:
-            await self.error("Live transcript unavailable; final recognition continues")
+        except Exception as exc:
+            # This is just one of two recognizers. Do not display a speech
+            # failure while the other can still complete successfully.
+            logging.getLogger(__name__).warning("Streaming STT unavailable: %s", type(exc).__name__)
+            raise
 
     async def _finish(self, pcm, preview):
         try:
@@ -205,8 +211,12 @@ class LocalConversation:
             # recognition on that same backend until the preview has ended.
             if preview is not None and not self.url:
                 await asyncio.gather(preview, return_exceptions=True)
-            if self.normalize:
-                text = await self.recognize(pcm, preview)
+            if self.url:
+                try:
+                    text = await self.recognize(pcm, preview)
+                except RuntimeError as exc:
+                    await self.error(str(exc))
+                    return
                 if not text:
                     await self.error("Both speech recognizers returned no transcript")
                     return
@@ -229,11 +239,18 @@ class LocalConversation:
         # Final NeLF and native Nemotron commit run concurrently.
         primary, secondary = await asyncio.gather(self.stt.transcribe(pcm, RATE), preview,
                                                   return_exceptions=True)
-        if isinstance(primary, BaseException):
-            primary = ""
-        if isinstance(secondary, BaseException) or secondary is None:
-            secondary = ""
-        return await normalize_transcript(self.cfg, primary, secondary)
+        primary_failed = isinstance(primary, BaseException)
+        secondary_failed = isinstance(secondary, BaseException)
+        primary = "" if primary_failed else clean_transcript(primary)
+        secondary = "" if secondary_failed else clean_transcript(secondary or "")
+        logging.getLogger(__name__).info("Voice final: primary=%s streaming=%s",
+                                        "words" if primary else "failed" if primary_failed else "empty",
+                                        "words" if secondary else "failed" if secondary_failed else "empty")
+        if not primary and not secondary and (primary_failed or secondary_failed):
+            raise RuntimeError("Speech recognition failed; no final text")
+        if self.normalize:
+            return await normalize_transcript(self.cfg, primary, secondary)
+        return primary or secondary
 
     async def close(self):
         """Cancel unfinished audio (stop/disconnect), then accept a fresh turn."""
@@ -241,9 +258,10 @@ class LocalConversation:
         self.queue = None
         self.vad = EnergyVAD(rate=RATE)
         current = asyncio.current_task()
-        tasks = [t for t in (self.preview, self.final) if t is not None and t is not current and not t.done()]
+        tasks = [t for t in (self.preview, self.final) if t is not None and t is not current]
         for t in tasks:
-            t.cancel()
+            if not t.done():
+                t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.preview = None

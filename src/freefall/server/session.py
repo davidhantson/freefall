@@ -694,7 +694,7 @@ class Session:
                 return
             if not self.guard_tripped():
                 if local_request and self.turn_busy():
-                    await self.emit("error", code="audio_busy", message="Task still working; say stop to interrupt")
+                    await self.emit("error", code="audio_busy", message="Previous task still running")
                     return
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
