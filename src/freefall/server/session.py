@@ -20,6 +20,7 @@ from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
+from ..audio.local_conversation import LocalConversation
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
@@ -317,6 +318,7 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        self.local_voice = None
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -526,6 +528,11 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
+        if kind == 2 and self.local_voice is not None:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            self.local_voice.feed(payload)
+            return
         if kind == 2 and self.live is not None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
@@ -647,7 +654,7 @@ class Session:
         tags dropped, a stop word stops, anything else is the user's task)."""
         await self.listen(b"", transcript=text)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None):
+    async def listen(self, pcm, early=None, transcript: str | None = None, *, local_request=False):
         try:
             failure = None
             text = transcript
@@ -659,13 +666,18 @@ class Session:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
-                text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
+                if heard_speech(pcm, 24000):
+                    text = await (make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if local_request else self.transcribe(pcm))
+                else:
+                    text = ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
             if not text:
-                await self.emit("error", code="audio", message="No speech heard")
+                if not local_request:
+                    await self.emit("error", code="audio", message="No speech heard")
                 return
+            await self.emit("live.transcript", role="user", text=text, final=True)
             failure = "Speech recognized. Task did not start."
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
@@ -674,6 +686,9 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
+                if local_request and self.turn_busy():
+                    await self.emit("error", code="audio_busy", message="Task still working; say stop to interrupt")
+                    return
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
@@ -684,7 +699,7 @@ class Session:
                 ),
                 f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
                 "a speech model on this Mac in Settings > Voice. You can still type.",
-                fallback=True,
+                fallback=not local_request,
             )
         except SpeechOff:
             # public #1220: a local planner sends no voice to a hosted service.
@@ -693,7 +708,7 @@ class Session:
                 "Your model runs on this computer, so push to talk does not send your voice to a hosted "
                 "speech service. Pick a speech model on this computer in Settings > Voice, or set stt to "
                 "choose one. Nothing was sent. You can still type.",
-                fallback=True,
+                fallback=not local_request,
             )
         except AudioTooLong as exc:
             # DeepSeek takes 120 s at most: say so instead of failing silently.
@@ -703,7 +718,7 @@ class Session:
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
-            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=True)
+            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=not local_request)
         except MissingKey as exc:
             # Speech was recognized; the model has no key. Same code and words
             # as a typed request, so the app can send the user to Settings.
@@ -713,7 +728,7 @@ class Session:
             await self.audio_error(
                 failure or _transcription_error(self.cfg.stt, exc),
                 f"{type(exc).__name__}: {exc}"[:300],
-                fallback=failure is None,  # only when transcription itself failed
+                fallback=not local_request and failure is None,  # only for push to talk
             )
 
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
@@ -765,6 +780,8 @@ class Session:
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
             case "input.audio.end":
+                if self.local_voice is not None:
+                    return  # continuous voice uses VAD, never push-to-talk release
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
@@ -865,7 +882,10 @@ class Session:
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
                 with suppress(LiveStartError):
-                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
+                    if d.get("provider") == "local-voice":
+                        await self.local_voice_start()
+                    else:
+                        await self.live_start(d.get("provider"), speak=d.get("speak") is True)
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -1443,9 +1463,44 @@ class Session:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
+    async def local_voice_start(self):
+        if self.local_voice is not None or self.guard_tripped():
+            return
+        if not self.cfg.local_voice_enabled:
+            await self.emit("live.state", on=False, provider="local-voice",
+                            error="Enable FREEFALL_LOCAL_VOICE_ENABLED on the brain")
+            return
+        if self.live is not None:
+            await self.live_stop(notify=False)
+        try:
+            stt = make_stt(self.cfg.stt, self.cfg)
+            self.local_voice = LocalConversation(
+                stt, self.cfg, self.local_voice_partial,
+                lambda pcm: self.listen(pcm, local_request=True),
+                self.local_voice_error,
+            )
+        except (ValueError, RuntimeError) as exc:
+            await self.emit("live.state", on=False, provider="local-voice", error=str(exc))
+            return
+        self.drop_audio()
+        self.audio_overflow = False
+        await self.emit("live.state", on=True, provider="local-voice", audio_rate=24000)
+        if not self.turn_busy():
+            await self.label("Listening")
+
+    async def local_voice_partial(self, text):
+        text = clean_transcript(text)
+        if text:
+            await self.emit("live.transcript", role="user", text=text, final=False)
+
+    async def local_voice_error(self, message):
+        await self.emit("error", code="audio", message=message)
+
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
+        if self.local_voice is not None:
+            await self.live_stop(notify=False)
         if self.live is not None or self.guard_tripped():
             return
         self.live_starts += 1  # before any await or refusal: this attempt reports for itself
@@ -1529,6 +1584,11 @@ class Session:
             await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False):
+        voice, self.local_voice = self.local_voice, None
+        if voice is not None:
+            await voice.close()
+            if notify:
+                await self.emit("live.state", on=False, provider="local-voice")
         agent, self.live = self.live, None
         if agent is None:
             return
@@ -1675,6 +1735,8 @@ class Session:
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)
+            if self.local_voice is not None:
+                await self.local_voice.close()
             # Cancel all before waiting so the planner cannot send another
             # command while the speech recognizer closes, and a Live batch
             # has let go of the turn before the next request is accepted.

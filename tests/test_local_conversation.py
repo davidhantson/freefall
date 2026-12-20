@@ -1,0 +1,137 @@
+"""Offline contract of the local voice lane: no real model or microphone."""
+import asyncio
+import json
+import os
+import struct
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from freefall.audio.local_conversation import LocalConversation, RATE
+
+
+def chunk(level):
+    return struct.pack("<h", level) * (RATE // 20)
+
+
+async def feed(voice, level, count):
+    for _ in range(count):
+        voice.feed(chunk(level))
+        await asyncio.sleep(0)
+
+
+async def until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(.01)
+
+
+class FakeSTT:
+    async def transcribe(self, pcm, rate):
+        assert rate == RATE
+        return "partial"
+
+
+class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_is_display_only_and_one_final_per_turn(self):
+        partials, finals, errors = [], [], []
+
+        async def partial(text):
+            partials.append(text)
+
+        async def completed(pcm):
+            finals.append(pcm)
+
+        async def error(message):
+            errors.append(message)
+
+        voice = LocalConversation(FakeSTT(), SimpleNamespace(
+            partial_every_s=.2, local_voice_stream_url=""), partial, completed, error)
+        await feed(voice, 0, 10)
+        await feed(voice, 8000, 16)
+        await until(lambda: partials)
+        self.assertFalse(finals)
+        await feed(voice, 0, 14)
+        await until(lambda: len(finals) == 1)
+        await feed(voice, 0, 20)
+        self.assertEqual(len(finals), 1)
+        await feed(voice, 8000, 16)
+        await feed(voice, 0, 14)
+        await until(lambda: len(finals) == 2)
+        await voice.close()
+        self.assertFalse(errors)
+
+    async def test_stop_discards_unfinished_utterance(self):
+        finals = []
+
+        async def partial(text):
+            pass
+
+        async def completed(pcm):
+            finals.append(pcm)
+
+        voice = LocalConversation(FakeSTT(), SimpleNamespace(
+            partial_every_s=.2, local_voice_stream_url=""), partial, completed, partial)
+        await feed(voice, 8000, 12)
+        await voice.close()
+        await feed(voice, 0, 20)
+        self.assertFalse(finals)
+        await voice.close()
+
+    async def test_native_websocket_sends_suffixes_not_replayed_prefixes(self):
+        from websockets.asyncio.server import serve
+
+        received = bytearray()
+        partials, finals, errors = [], [], []
+        committed = asyncio.Event()
+
+        async def server(ws):
+            await ws.send(json.dumps({"type": "session.created"}))
+            update = json.loads(await ws.recv())
+            self.assertEqual(update["session"]["sample_rate"], RATE)
+            await ws.send(json.dumps({"type": "session.updated"}))
+            async for msg in ws:
+                if isinstance(msg, bytes):
+                    received.extend(msg)
+                    if len(received) == len(msg):
+                        await ws.send(json.dumps({
+                            "type": "conversation.item.input_audio_transcription.delta",
+                            "delta": "open",
+                        }))
+                else:
+                    self.assertEqual(json.loads(msg)["type"], "input_audio_buffer.commit")
+                    await ws.send(json.dumps({"type": "input_audio_buffer.committed"}))
+                    committed.set()
+                    return
+
+        async def partial(text):
+            partials.append(text)
+
+        async def completed(pcm):
+            await committed.wait()
+            finals.append(pcm)
+
+        async def error(message):
+            errors.append(message)
+
+        async with serve(server, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            with patch.dict(os.environ, {"FREEFALL_LOCAL_VOICE_STREAM_API_KEY": "test-key"}):
+                voice = LocalConversation(FakeSTT(), SimpleNamespace(
+                    partial_every_s=1, local_voice_stream_url=f"ws://127.0.0.1:{port}/v1/audio/transcriptions/realtime"),
+                    partial, completed, error)
+            await feed(voice, 0, 8)
+            await feed(voice, 8000, 8)
+            await until(lambda: partials)
+            self.assertEqual(partials, ["open"])
+            self.assertFalse(finals)
+            await feed(voice, 8000, 8)
+            await feed(voice, 0, 14)
+            await until(lambda: finals)
+            self.assertEqual(bytes(received), finals[0])
+            self.assertFalse(errors)
+            await voice.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

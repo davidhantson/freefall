@@ -105,6 +105,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "provider",
         "stt",
         "stt_early",
+        "local_voice_enabled",
+        "local_voice_stream_url",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -262,6 +264,9 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
+    # Opt-in continuous conversation with the configured STT and planner.
+    local_voice_enabled: bool = False
+    local_voice_stream_url: str = ""  # optional native PCM WebSocket, no key in config
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
