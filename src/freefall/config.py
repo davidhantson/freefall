@@ -128,6 +128,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        "planner_profile",
+        "planner_high_max_tokens",
     }
 )
 
@@ -295,6 +297,10 @@ class Config:
     # "none" to turn thinking off on a server that thinks by default. "" =
     # not sent. OpenRouter, DeepSeek and Vercel never send it.
     reasoning_effort: str = ""
+    # Ebi planner only: high reasons on the first observation and on recovery;
+    # fast uses no thinking on every turn. Other provider calls keep their effort.
+    planner_profile: str = "high"
+    planner_high_max_tokens: int = 8192
 
     # storage
     runs_dir: str = "runs"
@@ -610,6 +616,11 @@ def load_config(
         raise ConfigError(
             f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"
         )
+    cfg.planner_profile = cfg.planner_profile.strip().lower()
+    if cfg.planner_profile not in ("fast", "high"):
+        raise ConfigError("planner_profile must be fast or high")
+    if cfg.planner_high_max_tokens < 1:
+        raise ConfigError("planner_high_max_tokens must be positive")
     if cfg.max_turns < 0:
         raise ConfigError(
             "max_turns must be 0 (the mode's default) or more "

@@ -83,6 +83,11 @@ class OpenAICompatibleProvider:
             p["reasoning_effort"] = self.reasoning_effort
         return p
 
+    @property
+    def supports_planner_effort(self) -> bool:
+        # Do not change Ollama or the hosted subclasses with different APIs.
+        return self.vendor == "openai-compatible" and not self.think_off
+
     async def stream(
         self,
         messages: list[Message],
@@ -90,14 +95,18 @@ class OpenAICompatibleProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
+        payload = self.payload(messages, images, max_tokens)
+        if reasoning_effort is not None and self.supports_planner_effort:
+            payload["reasoning_effort"] = reasoning_effort
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
+            payload=payload,
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,

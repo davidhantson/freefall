@@ -27,3 +27,13 @@ def test_a_flag_prefix_is_an_error(argv, capsys):
 def test_whole_flags_still_parse():
     args = build_parser().parse_args(["run", "--text", "x", "--live", "--yes-live", "--no-confirm"])
     assert args.live and args.yes_live and args.text == "x"
+
+
+def test_planner_profile_cli_and_default():
+    from freefall.config import Config
+
+    assert Config().planner_profile == "high"
+    parser = build_parser()
+    for command in ("serve", "run"):
+        assert parser.parse_args([command, "--planner-profile", "Fast"]).planner_profile == "fast"
+        assert parser.parse_args([command, "--planner-profile", "high"]).planner_profile == "high"
