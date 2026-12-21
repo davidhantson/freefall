@@ -70,7 +70,7 @@ async def normalize_transcript(cfg, primary, secondary):
 
 
 class LocalConversation:
-    def __init__(self, stt, cfg, partial, completed, error):
+    def __init__(self, stt, cfg, partial, completed, error, *, detect_turns=True):
         self.stt = stt
         self.partial = partial
         self.completed = completed
@@ -93,7 +93,12 @@ class LocalConversation:
                 raise ValueError("Set FREEFALL_LOCAL_VOICE_STREAM_API_KEY for streaming STT")
         if self.normalize and not self.url:
             raise ValueError('Voice normalization needs the independent streaming STT URL')
-        self.vad = EnergyVAD(rate=RATE)
+        self.turn_model_dir = getattr(cfg, 'local_voice_turn_model_dir', '') if detect_turns else ''
+        if self.turn_model_dir:
+            from .turn_detection import load_detector
+            self.vad = load_detector(self.turn_model_dir, pcm16_16k)
+        else:
+            self.vad = EnergyVAD(rate=RATE)
         self.preview = None
         self.final = None
         self.queue = None
@@ -112,7 +117,7 @@ class LocalConversation:
                 self.sent = 0
                 if self.url:
                     self.queue = asyncio.Queue()
-                    self._suffix(self.vad.utterance())
+                    self._suffix(event.pcm or self.vad.utterance())
                     self.preview = asyncio.create_task(self._stream(self.queue))
             elif event.kind == "speech":
                 if self.queue is not None:
@@ -127,6 +132,20 @@ class LocalConversation:
                     self.queue.put_nowait(None)
                 self.final = asyncio.create_task(self._finish(event.pcm, self.preview))
                 self.queue = None
+                break  # never mix another utterance into a pending final
+            elif event.kind == "error":
+                self.speaking = False
+                self.queue = None
+                self.final = asyncio.create_task(self._discard_turn(self.preview))
+                break
+
+    async def _discard_turn(self, preview):
+        if preview is not None:
+            if not preview.done():
+                preview.cancel()
+            await asyncio.gather(preview, return_exceptions=True)
+        self.preview = None
+        await self.error("Smart Turn failed; command not sent")
 
     def _suffix(self, pcm):
         complete = len(pcm) // 6 * 6
@@ -256,7 +275,10 @@ class LocalConversation:
         """Cancel unfinished audio (stop/disconnect), then accept a fresh turn."""
         self.speaking = False
         self.queue = None
-        self.vad = EnergyVAD(rate=RATE)
+        if self.turn_model_dir:
+            self.vad.reset()
+        else:
+            self.vad = EnergyVAD(rate=RATE)
         current = asyncio.current_task()
         tasks = [t for t in (self.preview, self.final) if t is not None and t is not current]
         for t in tasks:

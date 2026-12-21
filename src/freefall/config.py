@@ -109,6 +109,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "local_voice_stream_url",
         "local_voice_normalize",
         "local_voice_hotwords",
+        "local_voice_turn_model_dir",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -271,6 +272,7 @@ class Config:
     local_voice_stream_url: str = ""  # optional native PCM WebSocket, no key in config
     local_voice_normalize: bool = False  # combine independent final STT hypotheses via the planner
     local_voice_hotwords: str = ""  # comma separated optional streaming speech hints
+    local_voice_turn_model_dir: str = ""  # local Silero and Smart Turn ONNX assets
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"

@@ -671,7 +671,7 @@ class Session:
                         # Explicit PTT shares the two final recognizers and restoration.
                         voice = LocalConversation(make_stt(self.cfg.stt, self.cfg), self.cfg,
                                                   self.local_voice_partial, self.local_voice_partial,
-                                                  self.local_voice_error)
+                                                  self.local_voice_error, detect_turns=False)
                         text = await voice.recognize(pcm)
                     else:
                         text = await (make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if local_request else self.transcribe(pcm))

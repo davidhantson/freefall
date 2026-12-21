@@ -31,3 +31,22 @@ The application and brain must be built from the same branch. Set the endpoint t
 ## Verification
 
 `python -m pytest tests/test_local_conversation.py` tests VAD turn boundaries, provisional vs final callbacks, cancellation and native binary suffix delivery using a fake recognizer and a loopback WebSocket. Test actual native STT and the macOS app with your own endpoints separately.
+
+## Ebi-compatible endpoint detection
+
+Run `bash scripts/install-turn-detection.sh` for the one-time model install and actual ONNX warmup. Then set `FREEFALL_LOCAL_VOICE_TURN_MODEL_DIR` to a directory containing the official
+`silero_vad.onnx` and `smart-turn-v3.2-cpu.onnx`. Install Transformers (Whisper
+feature extraction) into the same brain environment. NumPy and ONNX Runtime
+are provided by the existing local speech installation. These models run on
+CPU, not an external server. No audio is sent to a model download provider.
+
+This selects the Silero/Smart Turn model pair and upstream Speech-to-Speech
+v1.1.0 thresholds used by Ebi. A silence boundary starts an 800 ms grace for a
+complete turn or 2000 ms for an incomplete turn. Resumed speech cancels that
+boundary and extends the same audio and same Nemotron stream. Unlike the OWUI
+conversation backend, Freefall starts no desktop action until that grace ends.
+A long continuous utterance is not force-split by the previous 20-second
+energy-gate limit. The older EnergyVAD remains available when no directory is
+configured. An explicitly configured but unusable detector reports an error.
+
+Weights: https://github.com/snakers4/silero-vad and https://huggingface.co/pipecat-ai/smart-turn-v3.
