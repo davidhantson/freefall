@@ -531,7 +531,9 @@ class Session:
         if kind == 2 and self.local_voice is not None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
-            self.local_voice.feed(payload)
+            # A running task owns the turn. Do not send its ambient speech to STT.
+            if not self.turn_busy():
+                self.local_voice.feed(payload)
             return
         if kind == 2 and self.live is not None:
             if len(payload) % 2:
@@ -655,6 +657,8 @@ class Session:
         await self.listen(b"", transcript=text)
 
     async def listen(self, pcm, early=None, transcript: str | None = None, *, local_request=False):
+        if local_request and (self.turn_busy() or self.local_voice is None):
+            return
         try:
             failure = None
             text = transcript
@@ -684,8 +688,12 @@ class Session:
                 if not local_request:
                     await self.emit("error", code="audio", message="No speech heard")
                 return
+            if local_request and (self.turn_busy() or self.local_voice is None):
+                return
             await self.emit("live.transcript", role="user", text=text, final=True)
             failure = "Speech recognized. Task did not start."
+            if local_request and (self.turn_busy() or self.local_voice is None):
+                return
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
@@ -693,9 +701,6 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                if local_request and self.turn_busy():
-                    await self.emit("error", code="audio_busy", message="Previous task still running")
-                    return
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
@@ -1147,7 +1152,10 @@ class Session:
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
-                return self.start_instant(text, intent, mode, decider, user=user)
+                result = self.start_instant(text, intent, mode, decider, user=user)
+                if self.local_voice is not None:
+                    await self.local_voice.close()
+                return result
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1170,7 +1178,11 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
+        # Discard partial speech from a typed request (or the just committed
+        # voice turn). The recognizer stays installed for the next turn.
         self.job = asyncio.create_task(self.plan(b, t, routine))
+        if self.local_voice is not None:
+            await self.local_voice.close()
         return self.describe(t)
 
     def note_frames_held(self, reason):
@@ -1496,12 +1508,15 @@ class Session:
             await self.label("Listening")
 
     async def local_voice_partial(self, text):
+        if self.turn_busy() or self.local_voice is None:
+            return
         text = clean_transcript(text)
         if text:
             await self.emit("live.transcript", role="user", text=text, final=False)
 
     async def local_voice_error(self, message):
-        await self.emit("error", code="audio", message=message)
+        if not self.turn_busy() and self.local_voice is not None:
+            await self.emit("error", code="audio", message=message)
 
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend

@@ -1020,7 +1020,7 @@ final class AppState: ObservableObject {
         s.events.label = { [weak self] l in
             guard let self else { return }
             self.label = BuddyState(label: l.label)
-            if l.label == "Paused" || l.label == "Listening" { self.clearVoiceTranscript() }
+            if l.label == "Paused" || l.label == "Listening" || l.label == "Thinking" || l.label == "Working" { self.clearVoiceTranscript() }
         }
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
@@ -1192,7 +1192,7 @@ final class AppState: ObservableObject {
     private func clearVoiceTranscript() {
         spokenTranscript = ""
         transcriptFinal = false
-        overlay.model.clearTranscript()
+        overlay.model.retireTranscript()
     }
 
     func stop() {
@@ -1345,7 +1345,7 @@ final class AppState: ObservableObject {
         if let session, status == .connected {
             session.startLive(provider: "local-voice")
         } else if status != .connecting { connect() }
-        overlay.model.set(state: .listening)
+        if session?.taskIsActive != true { overlay.model.set(state: .listening) }
     }
 
     /// Live on: the mic streams continuously to the live model, which watches
@@ -1392,7 +1392,7 @@ final class AppState: ObservableObject {
         endAudioCapture()
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
-        overlay.model.set(state: .idle, text: "")
+        if session?.taskIsActive != true { overlay.model.set(state: .idle, text: "") }
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
@@ -1550,8 +1550,10 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        let key = TaskBook.run(session: brainSession, task: t.task_id)
+        let wasActive = tasks.contains { $0.run == key && $0.state == "active" }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
-        if t.state == "done" || t.state == "stopped" { clearVoiceTranscript() }
+        if t.state == "active" || (wasActive && (t.state == "done" || t.state == "stopped")) { clearVoiceTranscript() }
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {

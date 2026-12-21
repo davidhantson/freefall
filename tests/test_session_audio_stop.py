@@ -66,3 +66,46 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
             await session.close()
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_local_voice_waits_for_active_task_then_accepts_fresh_audio():
+    from unittest.mock import AsyncMock, Mock
+
+    async def run():
+        session = Session(Config(provider="fake", decider="fake", stt="fake"))
+        session.emit = AsyncMock()
+        session.start = AsyncMock()
+        voice = SimpleNamespace(feed=Mock(), close=AsyncMock())
+        session.local_voice = voice
+        session.job = asyncio.create_task(asyncio.sleep(60))
+        packet = HEADER.pack(2, 0.6, 1) + b"\x00\x20" * 2400
+        try:
+            session.media(packet)
+            voice.feed.assert_not_called()
+            await session.local_voice_partial("late partial")
+            await session.listen(b"", transcript="stop", local_request=True)
+            await session.listen(b"", transcript="late command", local_request=True)
+            session.emit.assert_not_awaited()
+            session.start.assert_not_awaited()
+            assert not session.job.done()
+
+            await session.stop()
+            voice.close.assert_awaited_once()
+            assert not session.turn_busy()
+            session.emit.reset_mock()
+            session.media(packet)
+            voice.feed.assert_called_once_with(packet[HEADER.size:])
+            await session.local_voice_partial("new partial")
+            await session.listen(b"", transcript="Open Finder", local_request=True)
+            session.start.assert_awaited_once_with("Open Finder", user=True)
+            assert session.emit.await_count == 2
+
+            await session.live_stop()
+            session.emit.reset_mock()
+            await session.local_voice_partial("stale after mic off")
+            await session.listen(b"", transcript="stale final", local_request=True)
+            session.emit.assert_not_awaited()
+        finally:
+            await session.close()
+
+    asyncio.run(run())
