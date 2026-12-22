@@ -319,7 +319,7 @@ struct SettingsView: View {
     var shortcuts: some View {
         Form {
             Section(header: FormHeader("Keys")) {
-                LabeledContent("Push to talk (hold)") {
+                LabeledContent("Local voice (toggle)") {
                     ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open],
                                      clearable: false) { s in
                         if let s { state.companion.talk = s }
@@ -364,7 +364,7 @@ struct SettingsView: View {
                     }
                 }
                 LabeledContent("Format") { Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink2) }
-                Text("The microphone opens while you hold the talk keys, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.")
+                Text("The microphone stays open while Local voice is on. The microphone button records a single request. A chosen microphone that is unplugged falls back to the system default.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             Section(header: FormHeader("Speech to text")) {

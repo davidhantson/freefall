@@ -224,7 +224,7 @@ final class AppState: ObservableObject {
     /// disclosure names it, and accepting turns Live on.
     @Published var wantsLive = false
     /// Who receives data right now (with the Live model while Live is on or asked for).
-    var shownRecipients: [String] { recipients(includeLive: live || wantsLive) }
+    var shownRecipients: [String] { recipients(includeLive: (live && !localVoice) || wantsLive) }
     /// Accepted, and the acceptance covers everyone who would receive data now.
     /// No frame is sent before this (connect() waits for it).
     var disclosureAccepted: Bool { consent.covers(shownRecipients) }
@@ -336,6 +336,9 @@ final class AppState: ObservableObject {
     @Published var draft = ""
     @Published var listening = false
     @Published var live = false
+    @Published var localVoice = false
+    @Published var spokenTranscript = ""
+    @Published var transcriptFinal = false
     @Published var liveDetail: String?
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
@@ -631,7 +634,7 @@ final class AppState: ObservableObject {
 
     /// The streaming indicator line, while connected.
     var sendingText: String {
-        Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
+        Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live && !localVoice),
                              active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
     }
 
@@ -670,7 +673,7 @@ final class AppState: ObservableObject {
     }
 
     var menuBarTitle: String {
-        Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
+        Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live && !localVoice),
                                 active: menuBarActivity.isActive)
     }
 
@@ -979,7 +982,9 @@ final class AppState: ObservableObject {
                 self.notify(.reconnected, state: .done)
             }
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
-            if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
+            if self.live && self.localVoice {
+                s.startLive(provider: "local-voice")
+            } else if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
             } else if self.live {
                 self.endLive(notify: false)
@@ -994,8 +999,14 @@ final class AppState: ObservableObject {
             let lost = self.status == .connected || self.reconnectAttempt > 0
             self.status = .unreachable(why)
             self.failPending(why)
+            self.clearVoiceTranscript()
             if self.live { self.endLive(notify: false) }
             if lost { self.recover(after: why) }
+        }
+        s.events.liveTranscript = { [weak self, weak s] t in
+            guard let self, let s, self.session === s, t.role == "user" else { return }
+            self.spokenTranscript = t.text
+            self.transcriptFinal = t.final ?? false
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
@@ -1006,7 +1017,11 @@ final class AppState: ObservableObject {
             self?.demoSaid = text
             self?.showAnswer(text)
         }
-        s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
+        s.events.label = { [weak self] l in
+            guard let self else { return }
+            self.label = BuddyState(label: l.label)
+            if l.label == "Paused" || l.label == "Listening" || l.label == "Thinking" || l.label == "Working" { self.clearVoiceTranscript() }
+        }
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
@@ -1016,6 +1031,7 @@ final class AppState: ObservableObject {
             self?.commandDone(c, out)
         }
         s.events.error = { [weak self] e in
+            if e.code.hasPrefix("audio") { self?.clearVoiceTranscript() }
             if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
             // The overlay shows the short line (ClientSession); when that
             // line could not say it all, the card has the whole reason.
@@ -1173,7 +1189,14 @@ final class AppState: ObservableObject {
         connect()
     }
 
+    private func clearVoiceTranscript() {
+        spokenTranscript = ""
+        transcriptFinal = false
+        overlay.model.retireTranscript()
+    }
+
     func stop() {
+        clearVoiceTranscript()
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
         cancelFirstLook("Stopped before it finished.")
@@ -1296,6 +1319,35 @@ final class AppState: ObservableObject {
 
     // MARK: - Live
 
+    /// Local conversation: the existing brain's STT and planner, not a Live model.
+    func setLocalVoice(_ on: Bool) {
+        if !on { if localVoice { endLive(notify: true) }; return }
+        guard !live else { return }
+        guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
+        if let problem = checkReadiness(for: .spoken) {
+            notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
+            return
+        }
+        if listening { stopListening() }
+        mic.deviceID = chosenMicrophone
+        beginAudioCapture(requiresLive: true)
+        do { try mic.start() } catch {
+            endAudioCapture()
+            overlay.model.showError("Microphone unavailable")
+            return
+        }
+        live = true
+        localVoice = true
+        spokenTranscript = ""
+        transcriptFinal = false
+        liveDetail = "Starting local voice"
+        session?.resumeInput()
+        if let session, status == .connected {
+            session.startLive(provider: "local-voice")
+        } else if status != .connecting { connect() }
+        if session?.taskIsActive != true { overlay.model.set(state: .listening) }
+    }
+
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
@@ -1333,12 +1385,14 @@ final class AppState: ObservableObject {
     func endLive(notify: Bool) {
         guard live else { return }
         live = false
+        localVoice = false
         liveDetail = nil
+        clearVoiceTranscript()
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
-        overlay.model.set(state: .idle)
+        if session?.taskIsActive != true { overlay.model.set(state: .idle, text: "") }
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
@@ -1355,6 +1409,8 @@ final class AppState: ObservableObject {
         session?.resumeInput()
         mic.deviceID = chosenMicrophone
         session?.beginTalk()
+        spokenTranscript = ""
+        transcriptFinal = false
         beginAudioCapture(requiresLive: false)
         do {
             try mic.start()
@@ -1371,6 +1427,7 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        clearVoiceTranscript()
         session?.endAudio()
         overlay.model.set(state: .thinking)
     }
@@ -1493,7 +1550,10 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        let key = TaskBook.run(session: brainSession, task: t.task_id)
+        let wasActive = tasks.contains { $0.run == key && $0.state == "active" }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        if t.state == "active" || (wasActive && (t.state == "done" || t.state == "stopped")) { clearVoiceTranscript() }
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {

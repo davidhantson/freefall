@@ -105,6 +105,11 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "provider",
         "stt",
         "stt_early",
+        "local_voice_enabled",
+        "local_voice_stream_url",
+        "local_voice_normalize",
+        "local_voice_hotwords",
+        "local_voice_turn_model_dir",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -123,6 +128,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        "planner_profile",
+        "planner_high_max_tokens",
     }
 )
 
@@ -262,6 +269,12 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
+    # Opt-in continuous conversation with the configured STT and planner.
+    local_voice_enabled: bool = False
+    local_voice_stream_url: str = ""  # optional native PCM WebSocket, no key in config
+    local_voice_normalize: bool = False  # combine independent final STT hypotheses via the planner
+    local_voice_hotwords: str = ""  # comma separated optional streaming speech hints
+    local_voice_turn_model_dir: str = ""  # local Silero and Smart Turn ONNX assets
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
@@ -284,6 +297,10 @@ class Config:
     # "none" to turn thinking off on a server that thinks by default. "" =
     # not sent. OpenRouter, DeepSeek and Vercel never send it.
     reasoning_effort: str = ""
+    # Ebi planner only: high reasons on the first observation and on recovery;
+    # fast uses no thinking on every turn. Other provider calls keep their effort.
+    planner_profile: str = "high"
+    planner_high_max_tokens: int = 8192
 
     # storage
     runs_dir: str = "runs"
@@ -599,6 +616,11 @@ def load_config(
         raise ConfigError(
             f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"
         )
+    cfg.planner_profile = cfg.planner_profile.strip().lower()
+    if cfg.planner_profile not in ("fast", "high"):
+        raise ConfigError("planner_profile must be fast or high")
+    if cfg.planner_high_max_tokens < 1:
+        raise ConfigError("planner_high_max_tokens must be positive")
     if cfg.max_turns < 0:
         raise ConfigError(
             "max_turns must be 0 (the mode's default) or more "

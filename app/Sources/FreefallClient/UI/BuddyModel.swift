@@ -26,10 +26,11 @@ public final class BuddyModel: ObservableObject {
     }
 
     public struct Bubble: Equatable {
-        public enum Style: Equatable { case transcript, say }
+        public enum Style: Equatable { case transcript, step, say }
         public var text: String
         public var style: Style
         public var start: Double
+        public var retireAt: Double? = nil
         /// Characters visible at `time` (type-on 22 ms per char, capped 0.9 s).
         public func visible(at time: Double) -> Int {
             guard style == .say else { return text.count }
@@ -37,12 +38,14 @@ public final class BuddyModel: ObservableObject {
             return min(text.count, max(0, Int((time - start) / per)))
         }
         public func expired(at time: Double) -> Bool {
+            if let retireAt { return time >= retireAt }
             guard style == .say else { return false }
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
             return time > start + typed + 3 + 0.04 * words + Theme.Duration.slow
         }
         public func opacity(at time: Double) -> Double {
+            if let retireAt { return max(0, min(1, (retireAt - time) / 0.3)) }
             guard style == .say else { return 1 }
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
@@ -135,6 +138,9 @@ public final class BuddyModel: ObservableObject {
     public func set(state s: BuddyState, text: String? = nil) {
         let changed = s != state
         state = s
+        if s == .idle || s == .paused || s == .done || s == .error {
+            retireTaskBubble()
+        }
         labelText = text ?? s.word
         if changed {
             lastStateChange = Self.now
@@ -156,7 +162,33 @@ public final class BuddyModel: ObservableObject {
     public func showError(_ text: String) { set(state: .error, text: CompanionNotice.fit(text)) }
 
     public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
-    public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
+    public func transcript(_ text: String) {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearTranscript(); return }
+        bubble = Bubble(text: text, style: .transcript, start: Self.now)
+    }
+
+    /// Clear the actual cursor bubble, not the independent status label.
+    /// A spoken assistant answer is not a user transcript and is preserved.
+    public func clearTranscript() {
+        if bubble?.style == .transcript { bubble = nil }
+    }
+
+    /// One actual command at a time; never a model's private reasoning.
+    public func showStep(_ text: String) {
+        bubble = Bubble(text: text, style: .step, start: Self.now)
+    }
+
+    public func retireTranscript() {
+        if bubble?.style == .transcript { retireTaskBubble() }
+    }
+
+    /// Repeated terminal events must not extend the fade. A fresh utterance
+    /// or step replaces the bubble with a new lifetime.
+    public func retireTaskBubble() {
+        guard var b = bubble, b.style != .say, b.retireAt == nil else { return }
+        b.retireAt = Self.now + 1
+        bubble = b
+    }
 
     /// Who answered the confirmation pill; logged with every approval.
     public enum ConfirmSource: String, Sendable {

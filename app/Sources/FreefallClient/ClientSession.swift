@@ -133,6 +133,18 @@ public final class ClientSession {
     public private(set) var stopped = false
     private var planning = false
     private var takeoverPending = false
+    private var acceptsVoiceTranscript = false
+    private let taskVoiceLock = NSLock()
+    private var taskVoiceMuted = false
+    private var localVoiceRequested = false
+    private var activeVoiceTaskID: String?
+
+    public var taskIsActive: Bool { taskVoiceLock.withLock { taskVoiceMuted } }
+    private var localAudioMuted: Bool { taskVoiceLock.withLock { localVoiceRequested && taskVoiceMuted } }
+    private func muteTaskVoice(_ muted: Bool) {
+        taskVoiceLock.withLock { taskVoiceMuted = muted }
+        if muted { overlay?.model.retireTranscript() }
+    }
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
@@ -319,6 +331,8 @@ public final class ClientSession {
     }
 
     public func close() {
+        acceptsVoiceTranscript = false
+        overlay?.model.clearTranscript()
         stopped = true
         connection.onEvent = nil
         connection.onOpen = nil
@@ -514,7 +528,7 @@ public final class ClientSession {
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
-        guard mayTalk else { return }
+        guard mayTalk, !localAudioMuted else { return }
         talk.keep(chunk)
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
@@ -562,6 +576,7 @@ public final class ClientSession {
     }
 
     func finishOnDevice(_ text: String, after e: ErrorEvent) {
+        guard acceptsVoiceTranscript, !stopped else { return }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -580,6 +595,8 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        acceptsVoiceTranscript = true
+        overlay?.model.clearTranscript()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -587,6 +604,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        overlay?.model.clearTranscript()
         talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
@@ -635,12 +653,17 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        taskVoiceLock.withLock { localVoiceRequested = provider == "local-voice" }
+        acceptsVoiceTranscript = true
+        overlay?.model.clearTranscript()
         stopped = false
         tap?.resetKillSwitch()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
 
     public func stopLive() {
+        acceptsVoiceTranscript = false
+        overlay?.model.retireTranscript()
         send(EventType.liveStop, [String: String]())
         voice.flush()
     }
@@ -906,7 +929,11 @@ public final class ClientSession {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
+                if planning { muteTaskVoice(true) }
                 if l.label == "Paused" || l.label == "Listening" {
+                    muteTaskVoice(false)
+                    activeVoiceTaskID = nil
+                    overlay?.model.retireTaskBubble()
                     takeoverPending = false
                     halt(nack: nil)
                 }
@@ -944,22 +971,46 @@ public final class ClientSession {
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
-                if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                if t.state == "active" {
+                    activeVoiceTaskID = t.task_id
+                    muteTaskVoice(true)
+                }
+                if (t.state == "done" || t.state == "stopped"), activeVoiceTaskID == t.task_id {
+                    activeVoiceTaskID = nil
+                    muteTaskVoice(false)
+                    overlay?.model.retireTaskBubble()
+                    if live == nil { acceptsVoiceTranscript = false }
+                    if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                }
                 events.task(t)
             }
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
+                let wasLocal = live?.provider == "local-voice" || l.provider == "local-voice"
                 live = l.on ? l : nil
-                if !l.on { voice.flush() }
-                overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                if !l.on {
+                    acceptsVoiceTranscript = false
+                    overlay?.model.retireTranscript()
+                    voice.flush()
+                }
+                if !taskIsActive {
+                    if !l.on && wasLocal {
+                        overlay?.model.set(state: .idle, text: "")
+                    } else {
+                        overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                    }
+                }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
-                if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
+                if t.role == "user" {
+                    guard acceptsVoiceTranscript, !takeoverPending, !localAudioMuted else { return }
+                    overlay?.model.transcript(t.text)
+                } else { overlay?.model.say(t.text) }
                 events.liveTranscript(t)
             }
         case EventType.liveActivity:
@@ -980,6 +1031,7 @@ public final class ClientSession {
                     }
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
+                if e.code.hasPrefix("audio") { overlay?.model.clearTranscript() }
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
                 events.error(e)
@@ -1202,6 +1254,30 @@ public final class ClientSession {
 
     // MARK: - Commands
 
+    // Use the dispatched command, not speculative planner text or typed secrets.
+    static func stepLabel(_ command: Command) -> String? {
+        switch command {
+        case .open(let name): return "Open \(name)"
+        case .click: return "Click"
+        case .double: return "Double click"
+        case .press(let keys): return "Press \(keys.joined(separator: "+"))"
+        case .type, .typeElement: return "Type text"
+        case .scroll: return "Scroll"
+        case .drag: return "Drag"
+        case .move: return "Move pointer"
+        case .wait: return "Wait"
+        case .inspect: return "Inspect screen"
+        case .pressElement: return "Press element"
+        case .focusElement: return "Focus element"
+        case .copyRegion: return "Copy region"
+        case .pointAt, .pointElement: return "Point"
+        case .draw: return "Draw"
+        case .clearInk: return "Clear drawings"
+        case .say, .done: return nil
+        default: return "Execute action"
+        }
+    }
+
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
         guard inFlight == nil, !queue.isEmpty else { return }
@@ -1230,6 +1306,7 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        if taskIsActive, let step = Self.stepLabel(command) { overlay?.model.showStep(step) }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
             return
@@ -1357,6 +1434,8 @@ public final class ClientSession {
     }
 
     public func userStop() {
+        overlay?.model.retireTaskBubble()
+        if live == nil { acceptsVoiceTranscript = false }
         stopped = true
         halt(nack: .escape)
     }
@@ -1366,6 +1445,7 @@ public final class ClientSession {
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
+        if scope == .userInput || scope == .escape { overlay?.model.retireTaskBubble() }
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
         insertPending = false

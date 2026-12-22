@@ -38,6 +38,15 @@ struct PopoverView: View {
             }
             askField.padding(.horizontal, 14)
             talkHint.padding(.horizontal, 14).padding(.top, 6)
+            if !state.spokenTranscript.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(state.transcriptFinal ? "Transcript" : "Listening…").font(T.caption).foregroundStyle(P.ink2)
+                    Text(state.spokenTranscript).font(T.body).foregroundStyle(P.ink)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10).background(RoundedRectangle(cornerRadius: Theme.Radius.field).fill(P.surfaceSunken))
+                    .padding(.horizontal, 14).padding(.top, 8)
+            }
             if let note = state.talkMovedNote ?? state.shortcutNote {
                 shortcutNotice(note, dismissable: state.talkMovedNote != nil).padding(.horizontal, 14).padding(.top, 6)
             }
@@ -173,7 +182,7 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(state.listening ? "Stop listening" : "Talk")
-            .help("Talk: hold \(state.companion.talk.display)")
+            .help("Record one spoken request")
             TextField("Ask Freefall to do something", text: $state.draft)
                 .textFieldStyle(.plain)
                 .font(T.body)
@@ -192,15 +201,15 @@ struct PopoverView: View {
     /// shortcut that already existed), plus the instant commands.
     var talkHint: some View {
         HStack(spacing: 6) {
-            Text("Hold").font(T.caption).foregroundStyle(P.ink2)
+            Text("Press").font(T.caption).foregroundStyle(P.ink2)
             Keycap(text: state.companion.talk.display)
-            Text("to talk from any app").font(T.caption).foregroundStyle(P.ink2)
+            Text("to toggle local voice").font(T.caption).foregroundStyle(P.ink2)
             Spacer(minLength: 4)
             Text("Instant: \u{201C}scroll down\u{201D}").font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
                 .help("Instant commands need no model: " + Freefall.instantExamples.joined(separator: ", "))
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Talk shortcut: hold \(state.companion.talk.words), from any app")
+        .accessibilityLabel("Toggle local voice: \(state.companion.talk.words), from any app")
     }
 
     /// Under the talk hint: the shortcut was changed for this Mac, or the
@@ -233,16 +242,16 @@ struct PopoverView: View {
     /// Live: always-on voice + screen session (README: Live mode).
     var liveToggle: some View {
         HStack(spacing: 8) {
-            Circle().fill(state.live ? P.canopy : P.ink3).frame(width: 6, height: 6)
+            Circle().fill(state.localVoice ? P.canopy : P.ink3).frame(width: 6, height: 6)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Live").font(T.label).foregroundStyle(P.ink)
-                Text(state.live ? (state.liveDetail ?? "Listening and watching") : "Talk while it watches and acts")
+                Text("Local voice").font(T.label).foregroundStyle(P.ink)
+                Text(state.localVoice ? "Listening for your next request" : "Uses your configured speech and planner")
                     .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
             }
             Spacer()
-            Toggle("", isOn: Binding(get: { state.live }, set: { state.setLive($0) }))
+            Toggle("", isOn: Binding(get: { state.localVoice }, set: { state.setLocalVoice($0) }))
                 .toggleStyle(.switch).controlSize(.small).labelsHidden()
-                .accessibilityLabel("Live mode")
+                .accessibilityLabel("Local voice mode")
         }
     }
 

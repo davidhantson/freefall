@@ -176,6 +176,8 @@ class BrainConfig:
     max_turns: int = 6
     max_seconds: float = 120.0
     max_tokens: int = 600
+    planner_profile: str = "high"
+    planner_high_max_tokens: int = 8192
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
@@ -518,6 +520,7 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._planner_rethink = False
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -1514,6 +1517,7 @@ class Brain:
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
         if res.error:
+            self._planner_rethink = True
             timing.extra["error"] = res.error
             self._not_run(cmd)
             if cmd.verb in draw.ALL_DRAW_VERBS:
@@ -1721,6 +1725,16 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
+    def _planner_options(self, turn: int) -> dict:
+        """Request-local effort: never mutate a shared provider or the decider."""
+        options = {"max_tokens": self.cfg.max_tokens}
+        if getattr(self.provider, "supports_planner_effort", False):
+            high = self.cfg.planner_profile == "high" and (turn == 1 or self._planner_rethink)
+            options["reasoning_effort"] = "xhigh" if high else "none"
+            if high:
+                options["max_tokens"] = max(self.cfg.max_tokens, self.cfg.planner_high_max_tokens)
+        return options
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -1797,9 +1811,13 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
         )
         messages = [Message("system", prompt), Message("user", context)]
+        planner_options = self._planner_options(turn)
+        self._planner_rethink = False
+        effort = planner_options.get("reasoning_effort")
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
+            + (f" effort={effort}" if effort is not None else "")
         )
         self._log(
             "turn",
@@ -1809,6 +1827,7 @@ class Brain:
             request_t=request_t,
             context=logged,
             elements=len(table) if table else 0,
+            **planner_options,
         )
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
@@ -1840,7 +1859,7 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        stream = self.provider.stream(messages, images=images, **planner_options)
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -1874,6 +1893,7 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
+                    self._planner_rethink = True
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
@@ -2000,6 +2020,7 @@ class Brain:
                 "Look at the new screenshot and plan from there."
             )
         if n_cmds == 0 and not cut and not skipped:
+            self._planner_rethink = True
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -2053,6 +2074,7 @@ class Brain:
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
         if self._repeat_streak == 1:
+            self._planner_rethink = True
             self.feedback.append(
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
@@ -2180,6 +2202,8 @@ class Brain:
                         "Verify the target position or try a different control."
                     )
             self._last_mutating_cmd = None
+        if no_change:
+            self._planner_rethink = True
         return no_change
 
     async def screen_moved(self) -> bool | None:
@@ -2385,6 +2409,7 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
+                self._planner_rethink = True
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
@@ -2545,6 +2570,7 @@ class Brain:
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                        self._planner_rethink = True
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
@@ -2562,6 +2588,8 @@ class Brain:
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.
+            if self._refused_turn:
+                self._planner_rethink = True
             await self._settle()
             if self._after_repeat(changes0, result):
                 break

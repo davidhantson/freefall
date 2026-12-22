@@ -37,6 +37,47 @@ final class FakeInputs: AudioInputListing {
 /// Copy, Insert, launch at login and the microphone choice, all through
 /// fakes: no pasteboard, login item, microphone or posted events.
 @Suite struct CompanionClientTests {
+    @Test func transcriptBubbleClearsOnTerminalStates() {
+        let buddy = BuddyModel()
+        for state: BuddyState in [.paused, .idle, .done, .error] {
+            buddy.transcript("Open Gmail")
+            #expect(buddy.bubble?.style == .transcript)
+            buddy.set(state: state)
+            let deadline = buddy.bubble?.retireAt ?? 0
+            #expect(deadline > BuddyModel.now)
+            buddy.set(state: state)
+            #expect(buddy.bubble?.retireAt == deadline)
+            #expect((buddy.bubble?.opacity(at: deadline - 0.15) ?? 0) > 0)
+            buddy.advance(pointer: .zero, now: deadline + 0.01)
+            #expect(buddy.bubble == nil)
+        }
+        buddy.transcript("Open Finder")
+        buddy.clearTranscript()
+        #expect(buddy.bubble == nil)
+        buddy.say("Done")
+        buddy.clearTranscript()
+        #expect(buddy.bubble?.style == .say)
+    }
+    @Test func actualStepReplacesTranscriptAndRetiresOnPause() {
+        let buddy = BuddyModel()
+        buddy.transcript("Open Finder")
+        buddy.showStep("Open Finder")
+        #expect(buddy.bubble?.style == .step)
+        buddy.retireTranscript()
+        #expect(buddy.bubble?.retireAt == nil)
+        buddy.set(state: .paused)
+        let deadline = buddy.bubble?.retireAt ?? 0
+        #expect(deadline > BuddyModel.now)
+        buddy.transcript("Open Mail")
+        #expect(buddy.bubble?.retireAt == nil)
+        buddy.advance(pointer: .zero, now: deadline + 0.01)
+        #expect(buddy.bubble?.text == "Open Mail")
+    }
+    @Test func stepLabelsDoNotExposeTypedText() {
+        #expect(ClientSession.stepLabel(.type(text: "private text")) == "Type text")
+        #expect(ClientSession.stepLabel(.open(target: "Finder")) == "Open Finder")
+    }
+
     @Test func privateModeInsertRule() {
         // Whole screen: no restriction.
         #expect(ClientSession.insertRefusal(mode: .drive, targetApp: nil, targetFrontmost: false) == nil)

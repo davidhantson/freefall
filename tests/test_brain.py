@@ -545,3 +545,26 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+def test_ebi_planner_profile_first_turn_and_recovery_only():
+    for profile, expected in (
+        ("high", [("xhigh", 8192), ("none", 600), ("xhigh", 8192)]),
+        ("fast", [("none", 600), ("none", 600), ("none", 600)]),
+    ):
+        brain, provider, _, _ = make(
+            ["wait 1\n", "click 9999 9999\n", 'done "ok"\n'], planner_profile=profile
+        )
+        provider.supports_planner_effort = True
+        original = provider.stream
+        seen = []
+
+        async def record(messages, *, reasoning_effort, max_tokens, **kwargs):
+            seen.append((reasoning_effort, max_tokens))
+            async for chunk in original(messages, max_tokens=max_tokens, **kwargs):
+                yield chunk
+
+        provider.stream = record
+        result = asyncio.run(brain.run("test"))
+        assert result.status == "done"
+        assert seen == expected

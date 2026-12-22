@@ -59,3 +59,28 @@ def test_single_line_events_without_blank_separators(monkeypatch):
 def test_bad_line_does_not_hide_next_complete_object(monkeypatch):
     body = 'data: not-json\ndata: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
     assert collect(monkeypatch, body) == ["ok"]
+
+
+def test_planner_effort_is_per_request_not_provider_state(monkeypatch):
+    import json
+
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    async def run():
+        transport = httpx.MockTransport(respond)
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            provider = OpenAICompatibleProvider("test", None, "https://example.invalid", reasoning_effort="none")
+            for effort, budget in (("xhigh", 8192), ("none", 600), (None, 600)):
+                _ = [s async for s in provider.stream([Message("user", "hello")],
+                                                      reasoning_effort=effort, max_tokens=budget)]
+            assert provider.reasoning_effort == "none"
+
+    asyncio.run(run())
+    assert [(p["reasoning_effort"], p["max_tokens"]) for p in seen] == [
+        ("xhigh", 8192), ("none", 600), ("none", 600)
+    ]

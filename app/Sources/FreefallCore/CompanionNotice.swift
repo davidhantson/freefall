@@ -59,8 +59,12 @@ public struct CompanionNotice: Equatable, Sendable {
             short = "Another agent is acting"
         case "acting_lock":
             short = "Cannot create the acting lock"
-        case "audio", "audio_busy", "audio_empty":
-            short = "I could not hear that"
+        case "audio_busy":
+            short = "Still working on the previous request"
+        case "audio_empty":
+            short = "No microphone audio received"
+        case "audio":
+            short = lower.contains("no speech") ? "I could not hear that" : "Speech recognition failed"
         case "capture_start":
             short = "Screen capture stopped"
         default:
