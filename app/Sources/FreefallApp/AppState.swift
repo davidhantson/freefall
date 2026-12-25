@@ -264,6 +264,10 @@ final class AppState: ObservableObject {
     /// The popover's "Download…" on the update note (set by the app delegate).
     var openUpdate: () -> Void = {}
     /// "Voice stays on this Mac": speech-to-text on a local Whisper server (README: Voice that stays on your Mac).
+    @Published var ebiPlannerURL: String { didSet { defaults.set(ebiPlannerURL, forKey: "ebiPlannerURL") } }
+    @Published var ebiFinalSTTURL: String { didSet { defaults.set(ebiFinalSTTURL, forKey: "ebiFinalSTTURL") } }
+    @Published var ebiStreamURL: String { didSet { defaults.set(ebiStreamURL, forKey: "ebiStreamURL") } }
+    @Published var ebiHotwords: String { didSet { defaults.set(ebiHotwords, forKey: "ebiHotwords") } }
     @Published var voiceLocal: Bool { didSet { defaults.set(voiceLocal, forKey: "voiceLocal") } }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
@@ -541,6 +545,10 @@ final class AppState: ObservableObject {
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
+        ebiPlannerURL = d.string(forKey: "ebiPlannerURL") ?? ""
+        ebiFinalSTTURL = d.string(forKey: "ebiFinalSTTURL") ?? ""
+        ebiStreamURL = d.string(forKey: "ebiStreamURL") ?? ""
+        ebiHotwords = d.string(forKey: "ebiHotwords") ?? ""
         voiceLocal = d.bool(forKey: "voiceLocal")
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
@@ -585,7 +593,21 @@ final class AppState: ObservableObject {
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var brainArguments: [String] {
+        if provider == "Ebi" { return [] } // Ebi uses NeLF, not the on-Mac Whisper picker.
+        return BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+    }
+    var ebiEnvironment: [String: String] {
+        guard provider == "Ebi", !firstLook else { return [:] }
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Freefall/turn-detection").path
+        return BrainLaunch.EbiSettings(plannerURL: ebiPlannerURL, finalSTTURL: ebiFinalSTTURL,
+                                       streamURL: ebiStreamURL, hotwords: ebiHotwords)
+            .environment(turnModelDirectory: directory)
+    }
+    var effectiveBrainEnvironment: [String: String] {
+        ProcessInfo.processInfo.environment.merging(ebiEnvironment) { _, value in value }
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -623,7 +645,7 @@ final class AppState: ObservableObject {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
-                              brainSpecs: brainReportsSpecs,
+                              brainSpecs: brainReportsSpecs + (provider == "Ebi" ? [providerSpec, "nelf", "nemotron"] : []),
                               baseURL: { self.brainBaseURL(vendor: $0) })
     }
 
@@ -646,7 +668,7 @@ final class AppState: ObservableObject {
     /// brain the app starts will read (environment, then its config file).
     var deciderSpec: String? {
         if let reported = brainReportsDecider { return reported }
-        return Disclosure.deciderSpec(env: ProcessInfo.processInfo.environment, configText: brainConfigText)
+        return Disclosure.deciderSpec(env: effectiveBrainEnvironment, configText: brainConfigText)
     }
 
     var brainConfigText: String? {
@@ -658,12 +680,14 @@ final class AppState: ObservableObject {
     /// its config file); nil for the company's own API. The onboarding key
     /// check sends the key there, as the brain will.
     func brainBaseURL(vendor: String) -> String? {
-        Disclosure.baseURL(vendor: vendor, env: ProcessInfo.processInfo.environment, configText: brainConfigText)
+        if provider == "Ebi", vendor == "nemotron", !ebiStreamURL.isEmpty { return ebiStreamURL }
+        return Disclosure.baseURL(vendor: vendor, env: effectiveBrainEnvironment, configText: brainConfigText)
     }
 
     /// Who receives per-app notes (the planner only), named like the disclosure.
     var notesRecipient: String? {
-        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+        if provider == "Ebi" { return Disclosure.recipient(spec: providerSpec, baseURL: { self.brainBaseURL(vendor: $0) }) }
+        return Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
     }
 
     var disclosureText: String {
@@ -891,7 +915,7 @@ final class AppState: ObservableObject {
         let accounts = self.brainAccounts
         let read = self.brainKeys
         self.brain.ensure(brainURL: url, providerSpec: self.brainProviderSpec, arguments: self.brainArguments,
-                          keys: { read(accounts) }, done: done)
+                          settings: self.ebiEnvironment, keys: { read(accounts) }, done: done)
     }
 
     /// No session can open (the brain did not start, for example after a

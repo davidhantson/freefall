@@ -5,6 +5,7 @@
 #   scripts/install.sh --debug    faster debug build of the app
 #   scripts/install.sh --brain    only the Python brain (no Swift build)
 #   scripts/install.sh --open     open Freefall.app when done
+#   scripts/install.sh --install-app  install/update in Applications with Ebi voice
 #   FREEFALL_SIGNING=adhoc scripts/install.sh
 #                                 ad-hoc signature (make app-adhoc)
 #
@@ -23,11 +24,13 @@ cd "$ROOT"
 
 APP_BUILD=1
 OPEN=0
+INSTALL_APP=0
 for arg in "$@"; do
   case "$arg" in
     --debug) FREEFALL_CONFIG=debug; export FREEFALL_CONFIG ;;
     --brain) APP_BUILD=0 ;;
     --open) OPEN=1 ;;
+    --install-app) INSTALL_APP=1 ;;
     -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg (see --help)"; exit 2 ;;
   esac
@@ -99,14 +102,32 @@ if [ "$APP_BUILD" = 1 ]; then
   FREEFALL_SIGNING="${FREEFALL_SIGNING:-stable}" "$ROOT/app/scripts/bundle.sh"
 fi
 
+# Install/update the existing signed app, instead of asking the user to open
+# a development build. Keep the existing app location when possible.
+if [ "$INSTALL_APP" = 1 ] && [ "$APP_BUILD" = 1 ]; then
+  step "Ebi turn detection"
+  TURN_DIR="$SUPPORT/turn-detection"
+  bash "$ROOT/scripts/install-turn-detection.sh" "$TURN_DIR"
+  step "Install Freefall.app"
+  DEST="$HOME/Applications/Freefall.app"
+  if [ -d /Applications/Freefall.app ] || { [ ! -d "$DEST" ] && [ -w /Applications ]; }; then
+    DEST="/Applications/Freefall.app"
+  fi
+  mkdir -p "$(dirname "$DEST")"
+  # Install an exact copy of the signed bundle, not a merge with old resources.
+  rsync -a --delete "$ROOT/app/build/Freefall.app/" "$DEST/"
+  codesign --verify --deep --strict "$DEST"
+  echo "    Installed at $DEST (open Freefall from Spotlight)"
+fi
+
 # ---------------------------------------------------------------- done
 END=$(date +%s)
 step "Ready in $((END - START)) s"
 if [ "$APP_BUILD" = 1 ]; then
-  echo "    open app/build/Freefall.app     the app starts its brain by itself"
+  echo "    Freefall starts its brain by itself"
 fi
 echo "    make doctor                     check permissions and keys, with fixes in plain words"
 echo "    make brain                      run the brain by hand (for the CLI or another client)"
 if [ "$OPEN" = 1 ] && [ "$APP_BUILD" = 1 ]; then
-  open "$ROOT/app/build/Freefall.app"
+  open "${DEST:-$ROOT/app/build/Freefall.app}"
 fi

@@ -202,3 +202,19 @@ class LocalVoiceTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_nelf_uses_independent_endpoint_and_credential(monkeypatch):
+    from freefall.audio.stt import make_stt
+    from freefall.config import Config
+
+    monkeypatch.setenv("FREEFALL_NELF_BASE_URL", "http://127.0.0.1:8767/v1")
+    monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:10002/v1")
+    monkeypatch.setenv("NELF_API_KEY", "test-nelf")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "test-planner")
+    cfg = Config(stt_language="nl")
+    stt = make_stt("nelf:nelfproject/NeLF_S2T_Pytorch", cfg)
+    assert stt.base_url == "http://127.0.0.1:8767/v1"
+    assert stt._key == "test-nelf"
+    assert cfg.api_key("openai-compatible") == "test-planner"
+    assert stt.form()["language"] == "nl"

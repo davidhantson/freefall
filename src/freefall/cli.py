@@ -124,6 +124,7 @@ def _key_vendor(spec: str) -> str | None:
         "fake",
         "off",  # push to talk turned off (audio/stt.py OffSTT)
         "nemotron",
+        "nelf",
         "ollama",
         "lmstudio",
         "vllm",
@@ -419,6 +420,8 @@ KEY_ENV_FOR = {
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
+    "openai-compatible": "OPENAI_COMPATIBLE_API_KEY",
+    "nelf": "NELF_API_KEY",
 }
 
 # Freefall.app: provider names in Settings -> brain vendor. Keys live in the
@@ -434,6 +437,7 @@ APP_PROVIDERS = {
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
     "local": "ollama",
+    "ebi": "openai-compatible",
     "demo": "fake",
 }
 # Set by Freefall.app on the brain it starts: the key env var names it supplied

@@ -1,8 +1,28 @@
 # Local voice in the Ebison fork
 
-This is an opt-in, continuous **turn-based** voice lane. It uses Freefall's existing microphone, energy VAD, configured STT, planner and command executor. It does not create a cloud Live model. No partial transcript triggers a computer action; only final recognition starts a task.
+This is a continuous **turn-based** voice lane. It uses Freefall's existing microphone, energy VAD, configured STT, planner and command executor. It does not create a cloud Live model. No partial transcript triggers a computer action; only final recognition starts a task.
 
-## Configure the brain
+## Install or update the Mac app
+
+Run `make install` once from this fork (and again for future updates). Quit
+the previous Freefall app first. This builds the existing signed app and brain,
+installs the local endpoint-detection models, and installs the app in
+Applications. Open **Freefall** via Spotlight. The app starts its own brain;
+no Terminal session, shell exports or separately launched brain are required.
+
+In **Settings > Models**, choose **Ebi** once, retain the Glimmer model alias
+and enter the three existing inference, NeLF and Nemotron URLs. Apply the
+settings. Save the Glimmer and Nemotron keys (and NeLF key if required)
+using the existing API keys picker. Settings persist in UserDefaults, used
+only by the app-owned brain; the keys remain in the login Keychain. Ebi is
+for your trusted network and permits the existing private HTTP/WS endpoints.
+Without configured endpoints the voice lane reports an error rather than
+sending your audio to an unrelated service. Local decider, norm1000, AX-first,
+high initial and recovery planning, low execution and low transcript
+normalization are selected when using Glimmer. Use the existing Local voice
+button or global talk shortcut.
+
+## Manual brain (CLI clients only)
 
 Keep the existing working STT and planner settings. Add to the **owner-controlled** environment of the brain:
 
@@ -16,7 +36,7 @@ With only that setting, interim transcripts use the configured STT on growing au
 export FREEFALL_LOCAL_VOICE_STREAM_URL="wss://your-stt-host/v1/audio/transcriptions/realtime"
 ```
 
-Provide its existing bearer credential through the process environment as `FREEFALL_LOCAL_VOICE_STREAM_API_KEY`; do not commit it. The existing brain cleartext opt-in applies for private HTTP/WS endpoints. Streaming receives 16 kHz PCM and only the new audio suffix after the first VAD pre-roll. The existing configured STT independently recognizes the final utterance. To combine both final hypotheses using the already configured OpenAI-compatible Strata planner, set `FREEFALL_LOCAL_VOICE_NORMALIZE=1`. This uses a no-thinking transcript restoration request only when the hypotheses disagree; no extra inference model or service is required. Set `FREEFALL_STT_LANGUAGE=nl` for Dutch, and optionally `FREEFALL_LOCAL_VOICE_HOTWORDS` to a comma-separated list of terms. The final restored text is the only input to the action planner. This integrates the same STT endpoints and normalization approach, not the internally authenticated Open WebUI conversation transport.
+Provide its existing bearer credential through the process environment as `FREEFALL_LOCAL_VOICE_STREAM_API_KEY`; do not commit it. The existing brain cleartext opt-in applies for private HTTP/WS endpoints. Streaming receives 16 kHz PCM and only the new audio suffix after the first VAD pre-roll. The existing configured STT independently recognizes the final utterance. To combine both final hypotheses using the already configured OpenAI-compatible planner, set `FREEFALL_LOCAL_VOICE_NORMALIZE=1`. This uses a low-reasoning Glimmer transcript restoration request only when the hypotheses disagree; no extra inference model or service is required. Set `FREEFALL_STT_LANGUAGE=nl` for Dutch, and optionally `FREEFALL_LOCAL_VOICE_HOTWORDS` to a comma-separated list of terms. The final restored text is the only input to the action planner. This integrates the same STT endpoints and normalization approach, not the internally authenticated Open WebUI conversation transport.
 
 ## Use it
 

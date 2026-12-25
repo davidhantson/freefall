@@ -51,6 +51,8 @@ public enum BrainLaunch {
                  defaultModel: "gemini-3.1-flash-lite", keyHint: "aistudio.google.com/apikey"),
         Provider(name: "DeepSeek", vendor: "deepseek", keyAccount: "DEEPSEEK_API_KEY",
                  defaultModel: "deepseek-flash", keyHint: "platform.deepseek.com/api_keys"),
+        Provider(name: "Ebi", vendor: "openai-compatible", keyAccount: "OPENAI_COMPATIBLE_API_KEY",
+                 defaultModel: "muse-glimmer-1.5-30b", keyHint: "Your local OpenAI-compatible inference server"),
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
@@ -60,7 +62,9 @@ public enum BrainLaunch {
     ]
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
-    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
+    public static var keyAccounts: [String] {
+        providers.compactMap(\.keyAccount) + ["NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"]
+    }
 
     /// The accounts handed to the brain the app starts: the selected
     /// provider's key, the Live model's key, and the OpenAI key, which the
@@ -76,7 +80,47 @@ public enum BrainLaunch {
         for a in [provider(named: name).keyAccount, liveKey, "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
             out.append(a)
         }
+        if name == "Ebi" {
+            out += ["NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"]
+        }
         return out
+    }
+
+    /// Non-secret, persisted Ebi settings. The app supplies these only to the
+    /// brain it owns; the user's shell is not part of the launch contract.
+    public struct EbiSettings: Equatable, Sendable {
+        public var plannerURL: String
+        public var finalSTTURL: String
+        public var streamURL: String
+        public var hotwords: String
+        public init(plannerURL: String = "", finalSTTURL: String = "", streamURL: String = "", hotwords: String = "") {
+            self.plannerURL = plannerURL
+            self.finalSTTURL = finalSTTURL
+            self.streamURL = streamURL
+            self.hotwords = hotwords
+        }
+
+        public func environment(turnModelDirectory: String) -> [String: String] {
+            var out = [
+                "FREEFALL_DECIDER": "local",
+                "FREEFALL_PLANNER_PROFILE": "high",
+                "FREEFALL_COORDINATE_SPACE": "norm1000",
+                "FREEFALL_AX_FAST_PATH": "1",
+                "FREEFALL_LOCAL_VOICE_ENABLED": "1",
+                "FREEFALL_LOCAL_VOICE_NORMALIZE": "1",
+                "FREEFALL_LOCAL_VOICE_TURN_MODEL_DIR": turnModelDirectory,
+                "FREEFALL_STT": "nelf:nelfproject/NeLF_S2T_Pytorch",
+                "FREEFALL_STT_LANGUAGE": "nl",
+                "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
+            ]
+            if !plannerURL.isEmpty { out["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = plannerURL }
+            if !finalSTTURL.isEmpty {
+                out["FREEFALL_NELF_BASE_URL"] = finalSTTURL
+            }
+            if !streamURL.isEmpty { out["FREEFALL_LOCAL_VOICE_STREAM_URL"] = streamURL }
+            if !hotwords.isEmpty { out["FREEFALL_LOCAL_VOICE_HOTWORDS"] = hotwords }
+            return out
+        }
     }
 
     /// A model API key the app's own environment may carry (exported in a

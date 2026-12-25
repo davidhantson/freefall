@@ -184,6 +184,19 @@ struct SettingsView: View {
                         .onSubmit { state.brainSettingsChanged() }
                 }
             }
+            if state.provider == "Ebi" {
+                TextField("Inference URL (…/v1)", text: $state.ebiPlannerURL)
+                    .onSubmit { state.brainSettingsChanged() }
+                TextField("NeLF URL (…/v1)", text: $state.ebiFinalSTTURL)
+                    .onSubmit { state.brainSettingsChanged() }
+                TextField("Nemotron WebSocket URL", text: $state.ebiStreamURL)
+                    .onSubmit { state.brainSettingsChanged() }
+                TextField("Voice vocabulary (optional)", text: $state.ebiHotwords)
+                    .onSubmit { state.brainSettingsChanged() }
+                Button("Apply Ebi settings") { state.brainSettingsChanged() }
+                Text("Saved on this Mac. Ebi uses your trusted local network (HTTP/WS supported), NeLF and Nemotron, Silero and Smart Turn, and high initial planning. Set service credentials in API keys below.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
             ModelPicksNote(provider: state.provider, model: state.model)
             ChatGPTPlanRow(state: state)
         }
@@ -232,7 +245,7 @@ struct SettingsView: View {
                     }
                 }
                 if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+                Text("Keys stay in your login Keychain. Freefall hands the selected model's key and its voice keys only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
