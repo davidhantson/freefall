@@ -84,3 +84,34 @@ def test_planner_effort_is_per_request_not_provider_state(monkeypatch):
     assert [(p["reasoning_effort"], p["max_tokens"]) for p in seen] == [
         ("xhigh", 8192), ("none", 600), ("none", 600)
     ]
+
+
+def test_ebi_glimmer_reasoning_never_runs_as_content(monkeypatch):
+    import json
+
+    seen = []
+    def respond(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, text=(
+            'data: {"choices":[{"delta":{"reasoning_content":"click 10 10"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"press #1\\n"}}]}\n\n'
+            'data: {"usage":{"prompt_tokens":50,"completion_tokens":12,'
+            '"prompt_tokens_details":{"cached_tokens":30},"completion_tokens_details":{"reasoning_tokens":8}}}\n\n'
+            'data: [DONE]\n\n'
+        ))
+
+    async def run():
+        transport = httpx.MockTransport(respond)
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            provider = OpenAICompatibleProvider("muse-glimmer-1.5-30b", None, "http://localhost:10002/v1",
+                                                reasoning_effort="none")
+            for effort in (None, "none", "low", "medium", "high", "xhigh"):
+                output = [s async for s in provider.stream([Message("user", "hello")], reasoning_effort=effort)]
+                assert output == ["press #1\n"]
+                assert provider.timing.first_reasoning_at <= provider.timing.first_token_at
+                assert provider.timing.cached_tokens == 30
+                assert provider.timing.reasoning_tokens == 8
+
+    asyncio.run(run())
+    assert [p["reasoning_effort"] for p in seen] == ["low", "low", "low", "medium", "high", "xhigh"]

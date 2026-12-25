@@ -43,6 +43,7 @@ async def normalize_transcript(cfg, primary, secondary):
     if not primary or not secondary or comparable(primary) == comparable(secondary):
         return primary or secondary
     from ..config import split_spec
+    from ..providers.openai_compatible import is_glimmer
     import httpx
     vendor, model = split_spec(cfg.provider)
     key = cfg.api_key(vendor)
@@ -58,7 +59,8 @@ async def normalize_transcript(cfg, primary, secondary):
                 'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': json.dumps({
                     'primary': primary, 'secondary': secondary,
                     'vocabulary': getattr(cfg, 'local_voice_hotwords', '')}, ensure_ascii=False)}],
-                'chat_template_kwargs': {'enable_thinking': False}, 'strata_checkpoint': False,
+                **({'reasoning_effort': 'low'} if is_glimmer(model) else
+                   {'chat_template_kwargs': {'enable_thinking': False}, 'strata_checkpoint': False}),
             })
             response.raise_for_status()
             restored = response.json()['choices'][0]['message']['content'].strip()

@@ -130,6 +130,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "reasoning_effort",
         "planner_profile",
         "planner_high_max_tokens",
+        "ax_fast_path",
     }
 )
 
@@ -301,6 +302,9 @@ class Config:
     # fast uses no thinking on every turn. Other provider calls keep their effort.
     planner_profile: str = "high"
     planner_high_max_tokens: int = 8192
+    # Compare AX-only and vision planning with the same model. Desktop tables
+    # must already be provided by the native target-app client.
+    ax_fast_path: bool = False
 
     # storage
     runs_dir: str = "runs"

@@ -1207,6 +1207,7 @@ class Session:
                 max_tokens=cfg.max_tokens,
                 planner_profile=cfg.planner_profile,
                 planner_high_max_tokens=cfg.planner_high_max_tokens,
+                ax_fast_path=cfg.ax_fast_path,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,

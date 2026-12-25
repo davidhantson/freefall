@@ -12,6 +12,11 @@ from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
+def is_glimmer(model: str) -> bool:
+    """The configured Muse Glimmer model (including quantization suffixes)."""
+    return "muse-glimmer" in model.lower()
+
+
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
 # ("none" turns thinking off; GPT-OSS maps it to "low"); the native /api/chat
@@ -68,6 +73,7 @@ class OpenAICompatibleProvider:
         self.base_url = base_url
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        self.planner_idle_effort = "low" if is_glimmer(model) else "none"
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -103,6 +109,8 @@ class OpenAICompatibleProvider:
         payload = self.payload(messages, images, max_tokens)
         if reasoning_effort is not None and self.supports_planner_effort:
             payload["reasoning_effort"] = reasoning_effort
+        if is_glimmer(self.model) and payload.get("reasoning_effort") == "none":
+            payload["reasoning_effort"] = "low"
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -116,7 +124,10 @@ class OpenAICompatibleProvider:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta") or {}
+                if delta.get("reasoning_content") or delta.get("reasoning"):
+                    self.timing.mark_reasoning()
+                text = delta.get("content")
                 if text:
                     self.timing.mark_token()
                     yield text
@@ -126,6 +137,8 @@ class OpenAICompatibleProvider:
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+                self.timing.cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                self.timing.reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
         self.timing.mark_done()
 
 

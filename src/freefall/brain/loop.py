@@ -82,7 +82,7 @@ from ..typed_text import remember as remember_typed
 from ..typed_text import scrub as scrub_typed
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .prompt import AX_FAST_PATH_PROMPT, build_context, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -288,6 +288,7 @@ class BrainConfig:
     max_tokens: int = 600
     planner_profile: str = "high"
     planner_high_max_tokens: int = 8192
+    ax_fast_path: bool = False
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
@@ -2469,10 +2470,46 @@ class Brain:
         options = {"max_tokens": self.cfg.max_tokens}
         if getattr(self.provider, "supports_planner_effort", False):
             high = self.cfg.planner_profile == "high" and (turn == 1 or self._planner_rethink)
-            options["reasoning_effort"] = "xhigh" if high else "none"
+            options["reasoning_effort"] = "xhigh" if high else getattr(self.provider, "planner_idle_effort", "none")
             if high:
                 options["max_tokens"] = max(self.cfg.max_tokens, self.cfg.planner_high_max_tokens)
         return options
+
+    async def _try_ax_fast_path(self, context: str, table, frame: Frame, options: dict) -> str | None:
+        """One complete AX command, or fall through to the normal planner.
+        Reuse the same provider, effort, parser and stop logic (PR #65).
+        Never dispatch any prefix of a rejected or truncated AX response.
+        """
+        stream = self.provider.stream(
+            [Message("system", AX_FAST_PATH_PROMPT), Message("user", context)],
+            images=(), **options,
+        )
+        stop_task = asyncio.create_task(self._stop_watch())
+        parts = []
+        try:
+            while not self._stopping():
+                chunk = await self._next_chunk(stream)
+                if chunk is None:
+                    break
+                parts.append(chunk)
+        finally:
+            stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
+            aclose = getattr(stream, "aclose", None)
+            if aclose:
+                await aclose()
+        if self._stopping() or getattr(getattr(self.provider, "timing", None), "truncated", False):
+            return None
+        candidate = "".join(parts).strip()
+        if len(candidate.splitlines()) != 1 or candidate == "NEED_VISION":
+            return None
+        probe = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table)
+        parsed = probe.feed(candidate + "\n") + probe.flush()
+        if len(parsed) != 1 or not isinstance(parsed[0], Command):
+            return None
+        if parsed[0].verb not in {"el_press", "el_type", "el_focus"} or probe.prose:
+            return None
+        return candidate + "\n"
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
@@ -2557,11 +2594,29 @@ class Brain:
         )
         messages = [Message("system", prompt), Message("user", context)]
         planner_options = self._planner_options(turn)
+        # A missing/truncated table, a zoom, recovery, or Guide needs the
+        # normal visual observation immediately; no speculative model call.
+        ax_attempt = bool(self.cfg.ax_fast_path and table and not table.truncated
+                          and len(images) == len(frames) and not self.cfg.guide
+                          and not self._planner_rethink)
+        fast_text = None
+        if ax_attempt:
+            started = self.clock.now()
+            try:
+                fast_text = await self._try_ax_fast_path(context, table, frame, planner_options)
+            except Exception:
+                self._model_failed = True
+                raise
+            self._log("ax_planner", turn=turn, hit=fast_text is not None,
+                      elapsed_ms=(self.clock.now()-started)*1000, images=0)
+            if self._stopping():
+                return 0, True
         self._planner_rethink = False
         effort = planner_options.get("reasoning_effort")
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
+            + (" [AX-only]" if fast_text is not None else " [vision]")
             + (f" effort={effort}" if effort is not None else "")
         )
         self._log(
@@ -2573,6 +2628,9 @@ class Brain:
             context=logged,
             elements=len(table) if table else 0,
             **planner_options,
+            planner_images=0 if fast_text is not None else len(images),
+            ax_attempt=ax_attempt,
+            ax_hit=fast_text is not None,
             # How long the frame took to grab and to encode, when the capturer
             # measured it (the e2e suite splits a step's observation clock).
             grab_ms=(frame.meta or {}).get("grab_ms"),
@@ -2617,7 +2675,10 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, **planner_options)
+        async def ax_reply():
+            yield fast_text
+
+        stream = ax_reply() if fast_text is not None else self.provider.stream(messages, images=images, **planner_options)
         stop_task = asyncio.create_task(self._stop_watch())
         line_start: float | None = None
         stopped = False
@@ -2714,6 +2775,10 @@ class Brain:
                 elif not guard.text.strip() and not self._stopping():
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
+                    pt = getattr(self.provider, "timing", None)
+                    if getattr(pt, "first_reasoning_at", None) is not None:
+                        raise ProviderError("the planner returned reasoning without command text"
+                                            + (" (output token limit reached)" if pt.truncated else ""))
                     raise ProviderError("the planner returned no text")
                 elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
                     # The reply stopped at the token limit in the middle of a
@@ -2770,6 +2835,12 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            cached_tokens=getattr(pt, "cached_tokens", None),
+            reasoning_tokens=getattr(pt, "reasoning_tokens", None),
+            reasoning_ttft_ms=(
+                (pt.first_reasoning_at - pt.request_start) * 1000
+                if getattr(pt, "first_reasoning_at", None) is not None else None
+            ),
             repeated_chunks=guard.repeats,
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,

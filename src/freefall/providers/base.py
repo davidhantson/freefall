@@ -184,6 +184,13 @@ class StreamTiming:
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
+    first_reasoning_at: float | None = None
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+    def mark_reasoning(self) -> None:
+        if self.first_reasoning_at is None:
+            self.first_reasoning_at = time.monotonic()
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

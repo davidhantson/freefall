@@ -568,3 +568,36 @@ def test_ebi_planner_profile_first_turn_and_recovery_only():
         result = asyncio.run(brain.run("test"))
         assert result.status == "done"
         assert seen == expected
+
+
+def test_ebi_glimmer_effort_and_recovery():
+    brain, provider, _, _ = make("done \"ok\"\n")
+    provider.supports_planner_effort = True
+    provider.planner_idle_effort = "low"
+    assert brain._planner_options(1) == {"max_tokens": 8192, "reasoning_effort": "xhigh"}
+    assert brain._planner_options(2) == {"max_tokens": 600, "reasoning_effort": "low"}
+    brain._planner_rethink = True
+    assert brain._planner_options(2) == {"max_tokens": 8192, "reasoning_effort": "xhigh"}
+
+
+def test_ebi_ax_path_requires_one_valid_element_action():
+    from freefall.elements import parse_table
+
+    table = parse_table({
+        "table": "test", "frame_seq": 1, "frame": [1280, 831],
+        "elements": [{"n": 1, "role": "AXButton", "title": "Bluetooth", "x": 1, "y": 2, "w": 20, "h": 20}],
+    })
+    for reply, expected in (
+        ("press #1\n", "press #1\n"),
+        ("NEED_VISION\n", None),
+        ("press #99\n", None),
+        ("press #1\npress #99\n", None),
+        ("click 10 10\n", None),
+        ('done "ok"\n', None),
+    ):
+        brain, provider, _, _ = make(reply)
+        result = asyncio.run(brain._try_ax_fast_path(
+            "Click Bluetooth", table, brain.ring.newest(), {"max_tokens": 600}
+        ))
+        assert result == expected, reply
+        assert provider.calls[0]["images"] == 0
