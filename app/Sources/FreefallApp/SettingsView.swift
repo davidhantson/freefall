@@ -164,11 +164,15 @@ struct SettingsView: View {
             if let note = state.brainNote {
                 Text(note).font(T.callout).foregroundStyle(P.ink2).textSelection(.enabled)
             }
-            Toggle(isOn: $state.autoStartBrain) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Start the brain automatically")
-                    Text("When nothing answers at a local brain URL, Freefall starts one with your model and keys.")
-                        .font(T.callout).foregroundStyle(P.ink2)
+            if state.provider == "Ebi" {
+                LabeledContent("Brain startup") { Text("Automatic") }
+            } else {
+                Toggle(isOn: $state.autoStartBrain) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Start the brain automatically")
+                        Text("When nothing answers at a local brain URL, Freefall starts one with your model and keys.")
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
                 }
             }
             LabeledContent("Provider and model") {
@@ -383,29 +387,38 @@ struct SettingsView: View {
                 Text("The microphone stays open while Local voice is on. The microphone button records a single request. A chosen microphone that is unplugged falls back to the system default.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
-            Section(header: FormHeader("Speech to text")) {
-                Toggle(isOn: Binding(get: { state.voiceLocal }, set: { on in state.setVoiceLocal(on) })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Voice stays on this Mac")
-                        Text("Your speech is turned into text by a Whisper server on this Mac (\(BrainLaunch.Voice.localURL)), never sent to a cloud service. The text of your request still goes to the model you picked. Live mode stays off while this is on, because it streams your voice to its model. Set up the server once: the README section Voice that stays on your Mac.")
-                            .font(T.callout).foregroundStyle(P.ink2)
-                        if let m = LocalSpeechModel.named(state.speechModel) {
-                            // The model wins over this switch, so off here does not mean Live can start.
-                            Text("\(m.name) is picked below, in Speech recognition. Live mode stays off while it is, even with this switch off.")
+            if state.provider == "Ebi" {
+                Section(header: FormHeader("Speech to text")) {
+                    LabeledContent("Recognition") { Text("Nemotron + NeLF") }
+                    LabeledContent("Endpoint detection") { Text("Silero + Smart Turn") }
+                    LabeledContent("Language") { Text("Automatic") }
+                    LabeledContent("Transcript restoration") { Text("Glimmer") }
+                }
+            } else {
+                Section(header: FormHeader("Speech to text")) {
+                    Toggle(isOn: Binding(get: { state.voiceLocal }, set: { on in state.setVoiceLocal(on) })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Voice stays on this Mac")
+                            Text("Your speech is turned into text by a Whisper server on this Mac (\(BrainLaunch.Voice.localURL)), never sent to a cloud service. The text of your request still goes to the model you picked. Live mode stays off while this is on, because it streams your voice to its model. Set up the server once: the README section Voice that stays on your Mac.")
                                 .font(T.callout).foregroundStyle(P.ink2)
+                            if let m = LocalSpeechModel.named(state.speechModel) {
+                                // The model wins over this switch, so off here does not mean Live can start.
+                                Text("\(m.name) is picked below, in Speech recognition. Live mode stays off while it is, even with this switch off.")
+                                    .font(T.callout).foregroundStyle(P.ink2)
+                            }
                         }
                     }
+                    Picker("Language", selection: Binding(get: { state.voiceLanguage }, set: { code in
+                        state.voiceLanguage = code
+                        state.brainSettingsChanged()
+                    })) {
+                        ForEach(BrainLaunch.Voice.languages, id: \.code) { Text($0.name).tag($0.code) }
+                    }
+                    Text("The language you speak. It goes to speech to text and tells the model how to read your request. Applies to the brain Freefall starts.")
+                        .font(T.callout).foregroundStyle(P.ink2)
                 }
-                Picker("Language", selection: Binding(get: { state.voiceLanguage }, set: { code in
-                    state.voiceLanguage = code
-                    state.brainSettingsChanged()
-                })) {
-                    ForEach(BrainLaunch.Voice.languages, id: \.code) { Text($0.name).tag($0.code) }
-                }
-                Text("The language you speak. It goes to speech to text and tells the model how to read your request. Applies to the brain Freefall starts.")
-                    .font(T.callout).foregroundStyle(P.ink2)
+                SpeechRecognitionSection(state: state)
             }
-            SpeechRecognitionSection(state: state)
             Section(header: FormHeader("Spoken replies")) {
                 Toggle(isOn: $state.voiceOn) {
                     VStack(alignment: .leading, spacing: 2) {

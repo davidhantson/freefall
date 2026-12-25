@@ -157,6 +157,10 @@ final class AppState: ObservableObject {
         didSet {
             defaults.set(provider, forKey: "provider")
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
+            if provider == "Ebi", oldValue != provider {
+                autoStartBrain = true
+                if live && !localVoice { endLive(notify: true) }
+            }
         }
     }
     @Published var model: String {
@@ -642,8 +646,9 @@ final class AppState: ObservableObject {
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
-        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
-                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive && provider != "Ebi" ? LiveProviders.forApp(liveProvider) : nil,
+                              openAIKey: (provider != "Ebi" || (speechSettings.enabled && speechSettings.engine == .openai))
+                                  && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs + (provider == "Ebi" ? [providerSpec, "nelf", "nemotron"] : []),
                               baseURL: { self.brainBaseURL(vendor: $0) })
@@ -1492,6 +1497,11 @@ final class AppState: ObservableObject {
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
+        if provider == "Ebi" {
+            if on { setLocalVoice(true) }
+            else { wantsLive = false; endLive(notify: true) }
+            return
+        }
         if on == live { return }
         liveError = nil
         if !on { wantsLive = false; endLive(notify: true); return }

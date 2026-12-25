@@ -15,12 +15,13 @@ import Testing
         #expect(env["FREEFALL_LOCAL_VOICE_STREAM_URL"] == "ws://asr.test/realtime")
         #expect(env["FREEFALL_STT"] == "nelf:nelfproject/NeLF_S2T_Pytorch")
         #expect(env["FREEFALL_LOCAL_VOICE_NORMALIZE"] == "1")
+        #expect(env["FREEFALL_STT_LANGUAGE"] == "auto")
         #expect(env["FREEFALL_AX_FAST_PATH"] == "1")
         #expect(env["FREEFALL_PLANNER_PROFILE"] == "high")
         #expect(env["FREEFALL_LOCAL_VOICE_TURN_MODEL_DIR"] == "/models")
         #expect(!env.keys.contains { $0.hasSuffix("_API_KEY") })
-        #expect(BrainLaunch.brainKeyAccounts(provider: "Ebi", liveProvider: "").contains("NELF_API_KEY"))
-        #expect(BrainLaunch.brainKeyAccounts(provider: "Ebi", liveProvider: "").contains("FREEFALL_LOCAL_VOICE_STREAM_API_KEY"))
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Ebi", liveProvider: "gemini-live:example") ==
+                ["OPENAI_COMPATIBLE_API_KEY", "NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"])
         #expect(!BrainLaunch.brainKeyAccounts(provider: "Local", liveProvider: "").contains("NELF_API_KEY"))
     }
 

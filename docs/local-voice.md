@@ -10,10 +10,14 @@ installs the local endpoint-detection models, and installs the app in
 Applications. Open **Freefall** via Spotlight. The app starts its own brain;
 no Terminal session, shell exports or separately launched brain are required.
 
-In **Settings > Models**, choose **Ebi** once, retain the Glimmer model alias
-and enter the three existing inference, NeLF and Nemotron URLs. Apply the
-settings. Save the Glimmer and Nemotron keys (and NeLF key if required)
-using the existing API keys picker. Settings persist in UserDefaults, used
+The first `make install` selects **Ebi** and automatic brain startup. It
+imports previously configured non-secret endpoints from the trusted user TOML
+or the old shell, leaving saved native preferences alone. In **Settings >
+Models**, enter the inference, NeLF and Nemotron URLs only if they were not
+already configured. Save the Glimmer and Nemotron keys (and NeLF key if
+required) using the existing API keys picker. Updates keep these settings.
+Glimmer planning, the dual recognition chain and endpointing are integral to
+Ebi, rather than user-facing experimental switches. Settings persist in UserDefaults, used
 only by the app-owned brain; the keys remain in the login Keychain. Ebi is
 for your trusted network and permits the existing private HTTP/WS endpoints.
 Without configured endpoints the voice lane reports an error rather than

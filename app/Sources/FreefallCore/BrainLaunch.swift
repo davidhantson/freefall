@@ -72,6 +72,9 @@ public enum BrainLaunch {
     /// falls back to an offline checker without one). Other saved keys stay
     /// in the Keychain.
     public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
+        if name == "Ebi" {
+            return ["OPENAI_COMPATIBLE_API_KEY", "NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"]
+        }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
                        "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
@@ -79,9 +82,6 @@ public enum BrainLaunch {
         var out: [String] = []
         for a in [provider(named: name).keyAccount, liveKey, "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
             out.append(a)
-        }
-        if name == "Ebi" {
-            out += ["NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"]
         }
         return out
     }
@@ -110,7 +110,7 @@ public enum BrainLaunch {
                 "FREEFALL_LOCAL_VOICE_NORMALIZE": "1",
                 "FREEFALL_LOCAL_VOICE_TURN_MODEL_DIR": turnModelDirectory,
                 "FREEFALL_STT": "nelf:nelfproject/NeLF_S2T_Pytorch",
-                "FREEFALL_STT_LANGUAGE": "nl",
+                "FREEFALL_STT_LANGUAGE": "auto",
                 "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
             ]
             if !plannerURL.isEmpty { out["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = plannerURL }

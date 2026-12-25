@@ -117,6 +117,10 @@ if [ "$INSTALL_APP" = 1 ] && [ "$APP_BUILD" = 1 ]; then
   # Install an exact copy of the signed bundle, not a merge with old resources.
   rsync -a --delete "$ROOT/app/build/Freefall.app/" "$DEST/"
   codesign --verify --deep --strict "$DEST"
+  # Migrate the owner installation once, using the existing app preferences.
+  # Do not import credentials, which already live (or are entered) in Keychain.
+  "$VENV/bin/python" "$ROOT/scripts/configure-ebi-app.py" \
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist")"
   echo "    Installed at $DEST (open Freefall from Spotlight)"
 fi
 
