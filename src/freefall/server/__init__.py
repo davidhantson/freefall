@@ -23,6 +23,8 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..config import ConfigError
+from ..redact import redact
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -158,6 +160,10 @@ class Hub:
                     await s.emit("error", code="dry_run_only", message=str(exc))
                 except MissingKey as exc:
                     await s.emit("error", code="missing_key", message=str(exc))
+                except ConfigError as exc:
+                    # A model spec no request can use (public #2487): say what to
+                    # fix, instead of the bad_event below and a client timeout.
+                    await s.emit("error", code="bad_config", message=redact(str(exc)))
                 except (
                     ValueError,
                     TypeError,
@@ -285,7 +291,7 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg):
+async def serve(host, port, cfg, on_listening=None):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
@@ -295,6 +301,10 @@ async def serve(host, port, cfg):
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
             try:
+                # Only now is the port really ours: saying so earlier printed
+                # "listening" before a port already in use failed the bind (#1048).
+                if on_listening is not None:
+                    on_listening()
                 await asyncio.Future()
             finally:
                 # Before the control server closes: it would wait for them.

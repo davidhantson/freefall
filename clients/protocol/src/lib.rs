@@ -331,6 +331,8 @@ pub struct AxResult {
 pub struct SessionCreated {
     pub session: String,
     pub brain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_key_env: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -383,6 +385,10 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    /// The user said yes to this line (the brain asked first). The client
+    /// types into a password field only with it (`secure_field` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

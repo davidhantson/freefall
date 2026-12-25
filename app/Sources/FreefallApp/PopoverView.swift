@@ -245,8 +245,14 @@ struct PopoverView: View {
             Circle().fill(state.localVoice ? P.canopy : P.ink3).frame(width: 6, height: 6)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Local voice").font(T.label).foregroundStyle(P.ink)
-                Text(state.localVoice ? "Listening for your next request" : "Uses your configured speech and planner")
-                    .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                if !state.live, let error = state.liveError {
+                    // Why Live did not start or stopped (a missing key, a dead proxy, a closed session), kept after it switched off.
+                    Text(error).font(T.caption).foregroundStyle(P.cutaway)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                } else {
+                    Text(state.localVoice ? "Listening for your next request" : "Uses your configured speech and planner")
+                        .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                }
             }
             Spacer()
             Toggle("", isOn: Binding(get: { state.localVoice }, set: { state.setLocalVoice($0) }))

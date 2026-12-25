@@ -161,8 +161,10 @@ def test_closing_the_session_mid_start_leaves_no_app_server(codex):
 
 
 def test_other_planners_start_nothing(monkeypatch):
-    built = []
-    monkeypatch.setattr(session_mod, "get_provider", lambda *a, **k: built.append(a) or None)
+    """No process starts for them; an HTTP planner only gets its connection
+    opened (test_model_connections.py), with no provider warm() call."""
+    warmed = []
+    monkeypatch.setattr(session_mod.Session, "warm_provider", lambda self: warmed.append(self))
 
     async def work(ws, s):
         await asyncio.sleep(0.1)
@@ -170,4 +172,4 @@ def test_other_planners_start_nothing(monkeypatch):
 
     for provider in ("fake:demo", "openai:gpt-6-luna", "openrouter:google/gemini-3.1-flash-lite"):
         assert asyncio.run(session(Hub(Config(provider=provider, decider="fake")), work)) is None
-    assert built == []
+    assert warmed == []
