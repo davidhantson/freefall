@@ -338,9 +338,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let label = activity.displayLabel
         let word = label == .idle ? "" : ", \(label.word)"
         if state.status == .connected {
-            item.length = NSStatusItem.variableLength
-            b.imagePosition = .imageLeading
-            b.title = " " + state.menuBarTitle
+            // Ebi names three LAN services in its disclosure. Keep its menu-bar
+            // item compact so the long title does not hide it behind the notch.
+            // Full recipient and activity information stays in the tooltip and box.
+            let compact = state.provider == "Ebi"
+            item.length = compact ? NSStatusItem.squareLength : NSStatusItem.variableLength
+            b.imagePosition = compact ? .imageOnly : .imageLeading
+            b.title = compact ? "" : " " + state.menuBarTitle
             b.toolTip = "\(state.sendingText). Hold \(state.companion.talk.display) to talk."
             b.setAccessibilityLabel("Freefall\(word). \(state.sendingText)")
         } else {
