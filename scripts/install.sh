@@ -121,6 +121,9 @@ if [ "$INSTALL_APP" = 1 ] && [ "$APP_BUILD" = 1 ]; then
   # Do not import credentials, which already live (or are entered) in Keychain.
   "$VENV/bin/python" "$ROOT/scripts/configure-ebi-app.py" \
     "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist")"
+  # The installed bundle is the only production app. Spotlight must not find
+  # a second launchable copy in the source checkout after make install.
+  rm -rf "$ROOT/app/build/Freefall.app"
   echo "    Installed at $DEST (open Freefall from Spotlight)"
 fi
 
