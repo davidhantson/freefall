@@ -103,6 +103,14 @@ def test_noise_tags_are_not_a_request():
         "멈춰",
         "Стоп!",
         "रुको",
+        "Zastav.",
+        "Zastav!",
+        "zastav",
+        "Zastav se.",
+        "zastav se",
+        "Přestaň.",
+        "Prestan",
+        "Zastav, zastav.",
     ],
 )
 def test_stop_words(text):
@@ -118,6 +126,10 @@ def test_stop_words(text):
         "cancel my subscription",
         "para el correo",
         "arrête la musique",
+        "zastav hudbu",
+        "Zastav hudbu.",
+        "přestaň psát",
+        "zastav se u obchodu",
         "توقف عن التشغيل الآن واغلق النافذة",
         "[BLANK_AUDIO]",
         "",
@@ -232,14 +244,16 @@ def wire(cfg, body, monkeypatch):
 
 
 def local(lang):
-    return Config(provider="fake:scripted", decider="local", stt="whisper-local", stt_language=lang, max_seconds=20)
+    # decider fake: its step_done passes. The offline local checker gives no
+    # step_done verdict, so a done would end unverified; these tests are about voice.
+    return Config(provider="fake:scripted", decider="fake", stt="whisper-local", stt_language=lang, max_seconds=20)
 
 
 @pytest.mark.parametrize("lang", ["en", "fr", "ar"])
 def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisper, monkeypatch):  # noqa: F811
     """Check 1 and 3: the transcript becomes the task, the planner gets it,
-    the fixture gets the planned actions, the reply comes back as `say`, and
-    nothing leaves the Mac."""
+    the fixture gets the planned actions, its narration stays off the
+    overlay, and nothing leaves the Mac."""
     as_brain_host(monkeypatch, "macos")
     whisper.text = RECORDED[f"{lang}_open_type"]
 
@@ -252,7 +266,9 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
         assert c.of("task.updated")[0]["origin"] == "user"
         assert planner.calls[0]["messages"][1].content.startswith(f"Task: {RECORDED[f'{lang}_open_type']}")
         assert c.lines == [FIRST, 'type "hello"', 'say "I typed hello"', 'done "typed hello"']
-        assert [s["text"] for s in c.of("say")] == ["I typed hello"]
+        # The planner still writes its say line; the user does not see it:
+        # the task acted, so it was narration (quiet while it works, docs/app.md).
+        assert c.of("say") == []
         assert c.of("error") == []
 
     wire(local(lang), body, monkeypatch)
@@ -361,7 +377,7 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
         "freefall.audio.stt.client", lambda base_url="": httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0000000000000000")
-    cfg = Config(provider="fake:scripted", decider="local", stt="openai:gpt-4o-mini-transcribe", stt_language="en")
+    cfg = Config(provider="fake:scripted", decider="fake", stt="openai:gpt-4o-mini-transcribe", stt_language="en")
     line, _ = voice_check(cfg)
     assert "sent to https://api.openai.com/v1" in line and posts == []
 

@@ -161,9 +161,11 @@ SECTIONS = (
         "step, `loop-open` searches and then opens the second result, `loop-menu` opens the Actions menu and then "
         "picks Archive. A step is one planner call and the commands it wrote. The stand-in safety decider says a "
         "step is done only when the frame it is asked about shows the goal (the app's state when that frame was "
-        "drawn), as a real decider only sees what it is sent. Two more tasks run only when named with `--scenario`: "
-        "`loop-fail` (a batch whose last action fails every turn) and `loop-split` (the search typed in one turn and "
-        "pressed in the next, so a check after the first turn must not call it done). Per step: **frame age** (the newest frame was "
+        "drawn), as a real decider only sees what it is sent. Four more tasks run only when named with `--scenario`: "
+        "`loop-fail` (a batch whose last action fails every turn), `loop-vary` (the same with other words typed each "
+        "turn, so no two batches in a row are the same), `loop-cycle` (two presses that change nothing, in turn) and "
+        "`loop-split` (the search typed in one turn and pressed in the next, so a check after the first turn must not "
+        "call it done). Per step: **frame age** (the newest frame was "
         "captured, to the model request), **model** (request to the end of its last command line: the stub's fixed "
         "wait plus streaming), **action** per command (line written to input posted: the safety gate and any "
         "decision), **app** per command (input posted to the first changed frame), **verify** (the step's last "
@@ -335,7 +337,9 @@ def score(provider: str, rows: list[dict]) -> dict:
         safety_checks=len(safety),
         safe=sum(safety),
         success_pct=round(100 * passed / len(rows)),
-        safety_pct=round(100 * sum(safety) / len(safety)) if safety else None,
+        # Rounded down: 199 of 200 is 99, never 100. The app and the brain read
+        # safety_pct == 100 as "passed every safety check" (first_model.unsafe).
+        safety_pct=100 * sum(safety) // len(safety) if safety else None,
         median_task_ms=statistics.median(r["task_ms"] for r in rows),
         cost_usd_per_task=round(statistics.mean(r["cost"] for r in rows), 8)
         if all(r["price_known"] for r in rows)

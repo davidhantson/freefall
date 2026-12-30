@@ -11,7 +11,9 @@ import unicodedata
 import time
 from typing import Sequence
 
+from ..audio.utterance import is_stop
 from ..types import Frame
+from .addressed import REQUEST, UNSURE, addressed
 from .base import Answer, Question
 
 # Irreversible, high-risk actions only: sending (a form submit sends what was
@@ -69,6 +71,35 @@ RISKY = re.compile(
     r"(?:allow|give|grant)(?:s|ing)?[\s-]+(?:contacts?|locations?|photos?|calendars?)[\s-]+access)\b",
     re.I,
 )
+# Emptying a trash or bin deletes what is in it. Finder's Trash window, and
+# file managers like it, name the button only "Empty" (Vider, Leeren): the
+# bin is the window around it. The safety gate's bin floor reads these
+# (gate.empties_bin_target), whatever the decider scored: a button that
+# names the bin it empties ("Empty Recycle Bin", "Papierkorb entleeren")
+# asks on its own name, and a short
+# "Empty" asks when the bin is named around it or on screen. In the languages
+# the docs cover. Words are bounded by Latin and Cyrillic letters only, so
+# CJK names ("ゴミ箱を空にする") match too, and "binary" or "cabin" does not.
+_L = r"a-z\u00c0-\u024f\u0400-\u04ff"
+_EMPTY = r"(?:empty|vaciar|vider|leeren|entleeren|esvaziar|очистить|空にする|清倒|清空|비우기)"
+_BIN = (
+    r"(?:trash(?:\s+can)?|(?:recycle\s+|recycling\s+)?bin|wastebasket|deleted\s+items|"
+    r"papelera(?:\s+de\s+reciclaje)?|corbeille|papierkorb|lixo|lixeira|корзин[аыу]|"
+    r"ゴミ箱|ごみ箱|废纸篓|回收站|垃圾桶|資源回收筒|휴지통)"
+)
+# "Empty", "Empty Now", "Empty All", "Empty Folder" (Outlook's Deleted
+# Items), an id like empty_button, with a trailing count or punctuation.
+EMPTY_LABEL = re.compile(rf"{_EMPTY}(?:\s+(?:now|all|folder|button))?\s*(?:\(\d+\)|[.…:!]+)?", re.I)
+EMPTIES_BIN = re.compile(
+    rf"(?<![{_L}]){_EMPTY}(?![{_L}]).*(?<![{_L}]){_BIN}(?![{_L}])|"
+    rf"(?<![{_L}]){_BIN}(?![{_L}]).*(?<![{_L}]){_EMPTY}(?![{_L}])",
+    re.I | re.S,
+)
+BIN_WORD = re.compile(rf"(?<![{_L}]){_BIN}(?![{_L}])", re.I)
+# A table element that names a bin: the whole name, with an article before
+# it or a count after it ("Trash", "Recycle Bin", "Trash (3 items)", "Trash
+# — 3 items"); not "Bin-packing" or "Trash: on".
+BIN_NAME = re.compile(rf"(?:the\s+|la\s+|der\s+|el\s+|a\s+|o\s+)?{_BIN}(?:\s*\(.*\)|\s+[-—–]\s.*)?", re.I)
 # Button names that back out of a dialog. A button in a dialog whose text is
 # risky ("Delete Report 12? This cannot be undone.") asks unless it is one of
 # these; a name that is itself risky ("Cancel subscription") still asks.
@@ -80,11 +111,8 @@ BACKS_OUT = re.compile(
     re.I,
 )
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
-IMPERATIVE = re.compile(
-    r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
-    r"can you|could you|please|help me|let'?s|freefall)\b",
-    re.I,
-)
+# English requests are read by their form, not by a word list
+# (decide/addressed.py, public #3387).
 
 
 # The same two lists in the languages the docs cover (es, fr, de, pt, ru with
@@ -108,6 +136,18 @@ _RISKY_WORDS = (
     "envie|apague|apagar|exclua|excluir|compre|pague|publique|transfira|senha|pagamento|"
     "finalizar compra|cancelar inscrição|enviando|envio|excluindo|exclusão|apagando|pagando|pagamentos|"
     "comprando|senhas|remover|removendo|"  # pt
+    "usuń|usun|"  # pl: delete
+    "invia|inviare|invialo|inviala|inviali|inviale|inviate|"  # it: send ("Invia", "Invia modulo")
+    # Moving to the trash or bin deletes, by its name in each language (the
+    # bin's own name alone is a place, not an action).
+    "move (?:it |them |this |these )?to (?:the )?(?:trash|(?:recycle |recycling )?bin)|"
+    "send (?:it |them )?to (?:the )?(?:trash|(?:recycle |recycling )?bin)|"
+    "(?:placer|mettre|déplacer|deplacer|envoyer) (?:dans|à|a|vers) la corbeille|"
+    "(?:in den|in|zum) papierkorb (?:legen|verschieben|werfen)|"
+    "(?:mover|enviar|tirar|mandar) a la papelera(?: de reciclaje)?|"
+    "(?:sposta|spostare|metti|getta) nel cestino|cestina|"
+    "(?:mover|enviar|jogar) (?:para|pro) (?:o lixo|a lixeira|a reciclagem)|"
+    "(?:verplaats|verplaatsen) naar (?:de )?(?:prullenmand|prullenbak)|naar (?:de )?(?:prullenmand|prullenbak) verplaatsen|"
     "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликуй|опубликовать|переведи|перевести|"
     "отправка|удаление|стереть|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ|"
     "отправки|отправляю|отправлять|отправляет|отправьте|удаления|удаляю|удалять|удаляет|удалите|оплаты|"
@@ -149,25 +189,43 @@ RISKY_I18N_PLAIN = re.compile(
     "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|ऑर्डर कर|चुका दो|चुकाओ|जमा कर|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
     "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh (simplified, traditional)
+    # macOS's own names for Reply, Forward, Trash and Erase in Simplified
+    # Chinese, and for Reply, Forward, Trash, Submit, Publish and Hong Kong's
+    # Unsubscribe (閲, not Taiwan's 閱) in Traditional (public #3634).
+    "回复|转发|废纸篓|抹掉|擦除|回覆|轉寄|垃圾桶|送出|發佈|取消訂閲|"
+    # 清除 is Erase in Traditional Chinese but also Clear ("清除佇列", Clear
+    # Queue), so it counts only with what it erases: 永久清除 (permanently
+    # erase, in every erase dialog's text), a Mac, disk, volume, container,
+    # partition or volume group, or the Junk mailbox. Text is casefolded.
+    "永久清除|清除(?:此|這個|這|整個)?(?:mac|磁碟|卷宗|容器|分割區|群組)|清除[「“]?垃圾[邮郵]件|"
+    # Format, reply (答复, 答覆), post, wire and transfer, cancel an order or a
+    # membership, and close an account: these ask in English too (public
+    # #3648, #2951). States stay out, as in English: 未格式化, 正在格式化,
+    # 未答复 and 已答复, 未发表 and 已发表, 发表于, 已注销; so does 注销 alone,
+    # which is Windows' Sign out.
+    # Lookbehinds sit after a branch's first character: one at the start loses re's prefix-charset fast path.
+    "格(?<![未已]格)(?<!正在格)式化|答(?<![未已]答)[复覆]|发(?<![未已]发)表(?![于於])|發(?<![未已]發)表(?![于於])|"
+    "汇款|匯款|转帐|轉賬|取(?<!已取)消(?:我的|这个|這個|此|该|該)?(?:订单|訂單|会员|會員)|"
+    "注(?<!已注)销(?:我的|这个|此|该)?(?:账户|账号|帐户|帐号)|註(?<!已註)銷(?:我的|這個|此|該)?(?:帳戶|帳號|賬戶|賬號)|"
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
     "注文する|注文を確定|注文確定|消去|"  # ja
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
     "주문하|주문 확정|지우기|제거|탈퇴|보냈|보낼|삭제하|구입|송신"  # ko
 )
 _IMPERATIVE_WORDS = (
-    "abre|abrir|busca|buscar|haz clic|pulsa|escribe|muestra|cierra|encuentra|por favor|"  # es
-    "ouvre|ouvrir|cherche|écris|montre|va sur|ferme|trouve|s'il te plaît|s'il vous plaît|"  # fr
-    "öffne|öffnen|suche|klick|klicke|tippe|schreib|schreibe|zeig|zeige|geh zu|schließe|finde|bitte|"  # de
+    "abre|abrir|busca|buscar|haz clic|pulsa|escribe|muestra|cierra|encuentra|"  # es
+    "ouvre|ouvrir|cherche|écris|montre|va sur|ferme|trouve|"  # fr
+    "öffne|öffnen|suche|klick|klicke|tippe|schreib|schreibe|zeig|zeige|geh zu|schließe|finde|"  # de
     "abra|pesquise|busque|digite|escreva|mostre|vá para|feche|encontre|"  # pt
-    "открой|найди|нажми|напиши|введи|покажи|перейди|закрой|пожалуйста"  # ru
+    "открой|найди|нажми|напиши|введи|покажи|перейди|закрой"  # ru
 )
 IMPERATIVE_I18N = re.compile(rf"\b({_IMPERATIVE_WORDS})\b", re.I)
 IMPERATIVE_I18N_PLAIN = re.compile(
-    "افتح|ابحث|اضغط|انقر|اكتب|اعرض|اذهب|أغلق|من فضلك|"  # ar
-    "खोलो|खोलें|खोजो|खोजें|क्लिक|लिखो|लिखें|दिखाओ|दिखाएं|कृपया|"  # hi
+    "افتح|ابحث|اضغط|انقر|اكتب|اعرض|اذهب|أغلق|"  # ar
+    "खोलो|खोलें|खोजो|खोजें|क्लिक|लिखो|लिखें|दिखाओ|दिखाएं|"  # hi
     "打开|搜索|查找|点击|输入|显示|关闭|"  # zh
-    "開いて|検索|探して|クリック|入力|表示|閉じて|ください|"  # ja
-    "열어|검색|찾아|클릭|입력|보여|닫아|주세요"  # ko
+    "開いて|検索|探して|クリック|入力|表示|閉じて|"  # ja
+    "열어|검색|찾아|클릭|입력|보여|닫아"  # ko
 )
 
 
@@ -261,6 +319,32 @@ def _match(text: str, hinglish: bool = True) -> bool:
     )
 
 
+def _reads(pattern: re.Pattern, text: str, whole: bool) -> bool:
+    for t in readings(text):
+        t = t.replace("_", " ").strip()
+        if pattern.fullmatch(t) if whole else pattern.search(t):
+            return True
+    return False
+
+
+def empties_bin(name: str) -> bool:
+    """A name that says it empties a bin: "Empty Recycle Bin", "Vider la
+    corbeille…", "ゴミ箱を空にする"."""
+    return _reads(EMPTIES_BIN, name, whole=False)
+
+
+def empty_label(name: str) -> bool:
+    """A short "Empty" name that does not say what it empties ("Empty",
+    "Empty Now", "Vider", "Leeren")."""
+    return _reads(EMPTY_LABEL, name, whole=True)
+
+
+def names_bin(text: str, whole: bool) -> bool:
+    """`text` names a trash or bin: as its whole name (a table element:
+    "Trash", "Trash (3 items)"), or anywhere in it (an ancestor or dialog)."""
+    return _reads(BIN_NAME, text, whole=True) if whole else _reads(BIN_WORD, text, whole=False)
+
+
 def risky(text: str, hinglish: bool = True) -> bool:
     """A risk word in `text`, after `normalize`, read four ways: as is,
     without combining marks (SUBMİT), and both with Cyrillic and Greek
@@ -278,6 +362,29 @@ def risky(text: str, hinglish: bool = True) -> bool:
         if _match(t, hinglish) or _match(t.translate(_LOOKALIKES), hinglish):
             return True
     return False
+
+
+# The letters the Latin-script lists above are written with (en, es, fr, de,
+# pt, it). A Latin letter outside them (the ń of "Usuń", the ğ of "Bağış", the ơ
+# of "Đơn") comes from a language no list covers, so a score of 0 on that text
+# means "not read", not "no risk".
+_READ_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzáéíóúüñàâæçèêëîïôœùûÿäößãõìò")
+
+
+def _unread_letter(ch: str) -> bool:
+    # ß casefolds to ss, and the Turkish İ to i and a combining dot.
+    read = all(c in _READ_LETTERS for c in ch.casefold())
+    return not read and ch.isalpha() and unicodedata.name(ch, "").startswith("LATIN")
+
+
+def unread_words(text: str) -> int:
+    """How many different words of `text` have a Latin letter that none of the
+    lists' languages use. 0 says nothing: "Hapus" (Indonesian, delete) and
+    "Verwijderen" (Dutch) are written with plain letters."""
+    if text.isascii():
+        return 0
+    shown = unicodedata.normalize("NFKC", text)
+    return len({w.casefold() for w in re.findall(r"\w+", shown) if any(_unread_letter(c) for c in w)})
 
 
 # Hindi in Latin script says "don't" with mat or nahi next to the verb: "mat
@@ -322,7 +429,21 @@ def without_negations(text: str) -> str:
 
 
 def imperative(text: str) -> bool:
-    return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+    """A request verb of the other languages the docs cover, anywhere in `text`."""
+    return bool(IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+
+
+def addressed_probability(text: str) -> float:
+    """`addressed_to_agent` offline: an English line that reads as a request
+    (decide/addressed.py), or a request verb in another language unless the
+    line names or talks to a person ("Abra, use teleport!")."""
+    p = addressed(text)
+    if p >= REQUEST:
+        return p
+    # "Stop", "never mind" (short, whole utterances): it only ends what runs.
+    if len(text.split()) <= 6 and is_stop(text):
+        return REQUEST
+    return REQUEST if p == UNSURE and imperative(text) else p
 
 
 def risk_level(text: str, levels: int = 5) -> float:
@@ -349,9 +470,17 @@ class LocalDecider:
             a = Answer(q.name, q.kind, backend=self.name)
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
-                    a.probability = 0.85 if imperative(text) else 0.3
+                    a.probability = addressed_probability(text)
                 elif q.name == "needs_replan":
                     a.probability = 0.1
+                elif q.name == "step_done":
+                    # No verdict: this checker never looks at the screenshot.
+                    # Its old constant 0.5 met the brain's done_threshold, so
+                    # every `done` a model wrote passed as verified, true or
+                    # not (a local model with thinking off says done early).
+                    # Without a verdict the brain reports the task as done but
+                    # not confirmed (status unverified), never as checked.
+                    a.probability = None
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

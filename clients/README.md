@@ -11,6 +11,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
+FREEFALL_QT_E2E=1 make e2e-linux  # also check a Qt 6 QLineEdit (Ubuntu: python3-pyqt6, qt6-qpa-plugins)
 make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (the release workflow builds the published one)
 make build-clients      # release binaries
 ```
@@ -36,6 +37,12 @@ the bound app), guide (explain, point and draw; the client refuses every
 acting command itself) and drive (needs the app's consent flow, so the
 headless binaries refuse it).
 
+During a Background task the clients normally capture about once a second.
+After a successful click, keystroke or accessibility action they check for
+the result after about 250 ms. For actions in quick succession, they allow
+about 500 ms for the last change to appear while continuing to listen for
+commands and stops.
+
 ## Linux client
 
 ```
@@ -43,6 +50,10 @@ freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--
                [--max-width N]
 freefall-linux stop     stop the running client (see "Stop on any desktop")
 ```
+
+The Linux and Windows clients take `--text` and `--private` once per run; given
+twice, the run stops with an error instead of dropping the first one. For
+several tasks, put them in one `--text` as a numbered list, one task per line.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this
@@ -94,7 +105,18 @@ spoken stop word does not apply to it.
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
 the refusal names each reason.
-Portal calls time out (10 s for a call, 120 s for a dialog answer).
+Portal calls time out (10 s for a call, 120 s for a dialog answer). The
+screen-share picker gets one wait of 60 s for all its steps (each later
+step still gets at least 10 s): before it may open, the client prints what
+to pick (`waiting for your desktop's share picker: pick the screen to
+share ...`, or, when it sends a saved choice, what to pick if the picker
+opens anyway), and when nobody answers in time it
+closes the request and stops with `nobody answered the desktop's share
+picker within 60 s`, without opening the picker again. Drive mode on
+Wayland needs the portal's RemoteDesktop interface; on a desktop whose
+portal has none (xdg-desktop-portal-hyprland) the client says so before any
+picker opens, and dry-run, guide and background (with `--private`) still
+work there.
 The screen-share dialog is remembered (public #2608): Freefall asks the
 portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
 for a screencast, on SelectDevices for screencast plus remote desktop) and
@@ -170,8 +192,19 @@ model only when you named one (`decider` / `stt` in the config file,
 `FREEFALL_DECIDER` / `FREEFALL_STT`, `--decider` / `--stt`). Both
 clients print at the start of every run which hosted services the brain sends
 the screen, text or audio to, from its `session.created`; a job an older brain
-does not report is printed as "an unknown service". `Freefall.AppImage brain`
-and `freefall-brain.cmd` run by hand do not add the flag.
+does not report is printed as "an unknown service". A planner or safety check
+on a server you run (Ollama, LM Studio, vLLM, Nemotron, OpenAI-compatible)
+counts as this computer only when the brain reports `screen_local` true and
+the address this shell sets, if any, is loopback; otherwise it is printed as
+"the Ollama server at <host>", or "the Ollama server set in the brain's
+config" when only the brain knows the address (an older brain, or one started
+with its own `FREEFALL_OLLAMA_BASE_URL` or `base_urls`). An Ollama cloud
+model (a tag ending in `:cloud` or `-cloud`) is printed as "Ollama's cloud
+(<model>)" whatever the address. A brain on another machine (`--brain`
+not on loopback) speaks of its own computer, so its `screen_local` is not
+taken for this one: the line starts with "screen, text and audio go to the
+brain at <host>, not this computer". `Freefall.AppImage brain`
+and `freefall-brain` run by hand do not add the flag.
 
 On Linux, if `--brain URL` selects an endpoint other than the default
 `ws://127.0.0.1:8765/v1/session`, the AppImage connects the client directly.

@@ -66,7 +66,7 @@ struct OnboardingKeyForm {
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
-        ("OpenRouter", "OpenRouter"), ("DeepSeek", "DeepSeek"), ("Local", "Ollama"),
+        ("OpenRouter", "OpenRouter"), ("DeepSeek", "DeepSeek"), ("Ebi", "Ebi"), ("Local", "Ollama"),
     ]
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
@@ -86,10 +86,16 @@ extension OnboardingView {
     /// Who receives data with this provider, from the same rule as the
     /// disclosure (Live off, as it is during setup).
     func dataLine(_ provider: String) -> String {
-        let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider)
+        if provider == "Ebi" {
+            let names = state.recipients(includeLive: false)
+            return names.isEmpty ? "Ebi uses your configured inference and Open WebUI servers"
+                : "Data goes to \(Disclosure.list(names))"
+        }
+        let model = state.modelForProvider(provider)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
                                       openAIKey: state.keyIsSaved("OPENAI_API_KEY"),
-                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
+                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal,
+                                      brainURL: state.brainAddress)
         return r.isEmpty ? "Data stays on this Mac" : "Data goes to \(Disclosure.list(r))"
     }
 
@@ -341,8 +347,20 @@ extension OnboardingView {
                 Label("Could not save to Keychain. Try again.", systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(OB.ink)
             }
-            Text("Get one at \(chosen.keyHint). Kept as \(account) in your login Keychain.")
-                .font(.callout).foregroundStyle(OB.ink2)
+            if chosen.vendor == "anthropic" {
+                Text("Opening an app runs locally. Model tasks need a separate Anthropic API key, even with a Claude subscription.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                if let url = URL(string: "https://\(chosen.keyHint)") {
+                    Link("Get an Anthropic API key", destination: url)
+                }
+            }
+            if state.usesLocalVoice {
+                Text("Use your inference key here. Set the inference and Open WebUI addresses and the separate Open WebUI key in Settings > Models.")
+                    .font(.callout).foregroundStyle(OB.ink2)
+            } else {
+                Text("Get one at \(chosen.keyHint). Kept as \(account) in your login Keychain.")
+                    .font(.callout).foregroundStyle(OB.ink2)
+            }
         }
     }
 
@@ -353,7 +371,7 @@ extension OnboardingView {
                 if isStatic {
                     OBFieldLook(text: state.model, mono: true).frame(width: 220)
                 } else {
-                    TextField("Model", text: $state.model).font(.system(.body, design: .monospaced))
+                    TextField(ModelChoice.preselectedModel(provider: state.provider), text: $state.model).font(.system(.body, design: .monospaced))
                         .textFieldStyle(.roundedBorder).frame(width: 220)
                         .onSubmit { state.applyBrainSettings() }  // as in Settings: a running brain picks it up
                 }
@@ -371,7 +389,7 @@ extension OnboardingView {
         Task { @MainActor in
             // Where the brain will send this key: a custom base URL (a gateway) when one is set.
             let base = KeyCheck.vendor(provider: provider).flatMap { state.brainBaseURL(vendor: $0) }
-            let cleartext = ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
+            let cleartext = state.effectiveBrainEnvironment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
             let verdict = await KeyCheck.check(provider: provider, key: key, baseURL: base, allowCleartext: cleartext,
                                                send: Self.send)
             guard state.provider == provider, keyForm.value == key else { return }

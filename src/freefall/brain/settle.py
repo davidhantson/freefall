@@ -57,6 +57,7 @@ from typing import Protocol
 
 from ..capture.ring import shows_after
 from ..decide import base as dq
+from ..elements import SECURE_ROLES
 from ..types import Frame
 
 # No real change for this long: the screen stopped moving. More than one
@@ -87,6 +88,30 @@ STOP_POLL_S = 0.05
 # A planner's `wait MS` line: a still screen ends it early only after two
 # changes and this long without one (or a quarter of MS, if shorter).
 WAIT_LINE_QUIET_S = 0.6
+# Semantic wait (`wait_for "text"` / `wait_gone "text"`): bounded at 5 s.
+SEMANTIC_WAIT_MAX_S = 5.0
+SEMANTIC_WAIT_POLL_S = 0.05
+SEMANTIC_TEXT_FIELDS = ("title", "label", "placeholder", "value", "help", "dialog")
+
+
+def table_has_text(table, query: str) -> bool:
+    """Case-insensitive substring check over visible non-secure elements of
+    `table`. Password fields (`SECURE_ROLES`) are never searched."""
+    needle = " ".join(str(query).split()).casefold()
+    if not needle or table is None:
+        return False
+    els = getattr(table, "elements", None)
+    if not isinstance(els, dict):
+        return False
+    for el in els.values():
+        if not isinstance(el, dict) or el.get("role") in SECURE_ROLES:
+            continue
+        for key in SEMANTIC_TEXT_FIELDS:
+            val = el.get(key)
+            if isinstance(val, str) and needle in " ".join(val.split()).casefold():
+                return True
+    return False
+
 
 QUESTIONS = ("loading", "opening", "other_acting")
 
@@ -190,7 +215,7 @@ def churn_areas(frames: Sequence[Frame], since: float, client_t: float | None = 
 def real_changes(view: View) -> list[Frame]:
     """Changed frames after `since` that move the screen: not a caret, not an
     area that was already changing before the step. A frame without a
-    reported area always counts (the CLI's change gate reports none), and so
+    reported area always counts (a client that reports none), and so
     does one whose area the client reported as empty while its pixels differ
     (a heartbeat that already shows the action's result)."""
     churn = view.churn_areas()
@@ -385,7 +410,20 @@ def early_wait_rule() -> dict:
 # re-reads the element and refuses one that changed) and lines that post no
 # input. A pixel click, a key or typing after a wait gets the whole wait.
 EARLY_END_OK = frozenset(
-    {"el_press", "el_type", "el_focus", "say", "answer", "el_answer", "done", "note", "task", "wait"}
+    {
+        "el_press",
+        "el_type",
+        "el_focus",
+        "say",
+        "answer",
+        "el_answer",
+        "done",
+        "note",
+        "task",
+        "wait",
+        "wait_for",
+        "wait_gone",
+    }
 )
 # Re-plans one step may make while the early check says "not ready".
 MAX_EARLY_WAITS = 2

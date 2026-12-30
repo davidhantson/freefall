@@ -3,6 +3,7 @@
 The prepared stream belongs to one utterance. Only an identical committed
 planner payload may consume it; cancellation closes the producer first.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -165,4 +166,3 @@ class VoiceAnticipation:
         if candidate is not None:
             await candidate.close()
         return None
-

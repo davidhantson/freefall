@@ -49,7 +49,7 @@ def serve_config(env, *argv):
     """The Config `freefall serve ARGV` would listen with (the server is not started)."""
     seen = {}
 
-    async def fake_serve(host, port, cfg, on_listening=None):
+    async def fake_serve(host, port, cfg, on_listening=None, allow_remote=False):
         seen["cfg"] = cfg
 
     env.setattr(server_mod, "serve", fake_serve)
@@ -101,7 +101,7 @@ def test_the_apps_brain_without_an_openai_key_reports_no_openai_job(env, capsys)
     env.setenv("FREEFALL_APP_KEYS", "OPENROUTER_API_KEY")
     seen = {}
 
-    async def fake_serve(host, port, cfg, on_listening=None):
+    async def fake_serve(host, port, cfg, on_listening=None, allow_remote=False):
         seen["cfg"] = cfg
 
     env.setattr(server_mod, "serve", fake_serve)
@@ -119,7 +119,7 @@ def test_speech_to_text_turned_off_stays_off_with_a_deepseek_planner(env):
     assert cli._key_vendor("off") is None
     seen = {}
 
-    async def fake_serve(host, port, cfg, on_listening=None):
+    async def fake_serve(host, port, cfg, on_listening=None, allow_remote=False):
         seen["cfg"] = cfg
 
     env.setattr(server_mod, "serve", fake_serve)
@@ -173,5 +173,5 @@ def test_missing_key_points_the_apps_brain_at_settings(monkeypatch):
     assert by_hand == "No key for Anthropic. Add it in Settings > Models, or export ANTHROPIC_API_KEY=<your key>."
     monkeypatch.setenv("FREEFALL_APP_KEYS", "")  # the app started this brain, with no key saved
     from_app = str(MissingKey("anthropic", "ANTHROPIC_API_KEY"))
-    assert from_app == "No key for Anthropic. Paste it in Settings > Models."
+    assert from_app == "No key for Anthropic. Settings > Models. A Claude subscription does not include API access."
     assert "ANTHROPIC_API_KEY" not in from_app

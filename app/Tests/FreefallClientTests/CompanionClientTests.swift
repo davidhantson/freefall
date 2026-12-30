@@ -37,6 +37,32 @@ final class FakeInputs: AudioInputListing {
 /// Copy, Insert, launch at login and the microphone choice, all through
 /// fakes: no pasteboard, login item, microphone or posted events.
 @Suite struct CompanionClientTests {
+    @MainActor @Test func localVoiceFollowsTheActiveTaskAndDropsLateTranscripts() {
+        let session = ClientSession(config: SessionConfig())
+        var heard: [String] = []
+        session.events.liveTranscript = { heard.append($0.text) }
+        func transcript(_ text: String) {
+            session.handle(Envelope(type: EventType.liveTranscript, ts: 0, data: ["role": "user", "text": .string(text)]))
+        }
+        func task(_ id: String, _ state: String) {
+            session.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: ["task_id": .string(id), "state": .string(state)]))
+        }
+        session.startLive(provider: "local-voice")
+        session.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": "local-voice"]))
+        transcript("first")
+        task("a", "active")
+        task("b", "active")
+        task("a", "done")
+        #expect(session.taskIsActive && session.activeTaskID == "b")
+        transcript("during task")
+        task("b", "done")
+        #expect(!session.taskIsActive && session.activeTaskID == nil)
+        transcript("next")
+        session.stopLive()
+        transcript("late")
+        #expect(heard == ["first", "next"])
+    }
+
     @Test func transcriptBubbleClearsOnTerminalStates() {
         let buddy = BuddyModel()
         for state: BuddyState in [.paused, .idle, .done, .error] {
@@ -137,6 +163,43 @@ final class FakeInputs: AudioInputListing {
         #expect(pb.items == ["Line one\nLine two"])
         #expect(!AnswerActions.copy(" \n", to: pb))
         #expect(pb.items.count == 1)
+    }
+
+    /// Public #3574: Insert waits for focus to go back before it is sent.
+    /// Stop (or Esc twice) in that wait drops it, even when input resumes
+    /// before the wait ends; the next click still inserts.
+    @MainActor @Test(arguments: [false, true])
+    func stopCancelsDelayedInsert(doubleEscape: Bool) {
+        let s = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        let old = s.prepareInsert("Old")
+        if doubleEscape { s.userInput(.killAll) } else { s.userStop() }
+        s.resumeInput()
+        #expect(old() == nil)
+        #expect(!s.insertPending && sent.map(\.type) == [EventType.inputNack])
+        let fresh = s.prepareInsert("Fresh")
+        #expect(fresh() == true)
+        #expect(sent.map(\.type) == [EventType.inputNack, EventType.answerInsert])
+        #expect(sent.last?.data["text"]?.string == "Fresh")
+    }
+
+    /// Only the user's stop drops a waiting Insert: the brain's resting
+    /// "Listening", its "Paused" and a user-input interrupt do not.
+    @MainActor @Test func onlyTheUsersStopDropsADelayedInsert() {
+        let s = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        let insert = s.prepareInsert("Meet at 3 pm.")
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Listening")]))
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Paused")]))
+        s.userInput(.interrupt)
+        #expect(insert() == true)
+        #expect(sent.last?.type == EventType.answerInsert)
+        // A closed session sends nothing.
+        let late = s.prepareInsert("Later")
+        s.close()
+        #expect(late() == nil)
     }
 
     @Test func insertGoesToTheBrainThenRunsInTheDryRunExecutor() async throws {

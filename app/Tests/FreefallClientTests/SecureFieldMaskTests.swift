@@ -61,7 +61,7 @@ import Testing
         var frames = [CapturedFrame]()
         var logs = [String](), errors = [String]()
         let capture = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }
-        capture.onLog = { logs.append($0) }
+        capture.onLog = { logs.append($0.text) }
         capture.onError = { errors.append($0) }
         var verdict = SecureFieldMask.Verdict.hold(.noBounds)
         capture.secureFields = { _ in verdict }
@@ -270,6 +270,51 @@ import Testing
         #expect(s.newCapturer().seq == 40)  // the next frame is 41, which the brain accepts
     }
 
+    @Test func currentCaptureProblemClearsExactlyOnceOnRecovery() {
+        var cfg = SessionConfig()
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let s = ClientSession(config: cfg)
+        var recovered: [String] = []
+        s.events.captureRecovered = { recovered.append($0) }
+        #expect(s.captureProblem == nil)
+        s.showCaptureProblem(ScreenCapturer.accessibilityProbeFailed, code: "accessibility")
+        #expect(s.captureProblem == ScreenCapturer.accessibilityProbeFailed)
+        #expect(ScreenCapturer.accessibilityProbeFailed.contains("Accessibility on"))
+        s.recoverCaptureProblem()
+        s.recoverCaptureProblem()
+        #expect(recovered == [ScreenCapturer.accessibilityProbeFailed])
+        #expect(s.captureProblem == nil)
+    }
+
+    /// No capture starts here: only the callbacks of two idle capturers run.
+    @MainActor @Test func aReplacedCapturerReportsNothing() async {
+        var cfg = SessionConfig()
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let s = ClientSession(config: cfg)
+        let old = s.newCapturer(), new = s.newCapturer()
+        s.follow(old)
+        s.follow(new)
+        func settle() async {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        }
+        s.capturer = new
+        s.capturing = true
+        old.onHold?(.noBounds, 0)
+        old.onError?(ScreenCapturer.needsAccessibility)
+        old.onError?("target app exited")
+        await settle()
+        #expect(s.captureProblem == nil && s.capturing)
+        // The same reports from the current one count.
+        new.onHold?(.noBounds, 0)
+        await settle()
+        #expect(s.captureProblem == SecureFieldMask.Hold.noBounds.overlayText)
+        new.onError?("target app exited")
+        await settle()
+        #expect(s.captureProblem == "The shared app closed" && !s.capturing)
+    }
+
     @Test func aLastingHoldIsReportedOncePerReasonAndClearedWhenFramesFlow() throws {
         let capture = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { _ in }
         var reports: [SecureFieldMask.Hold?] = []
@@ -311,7 +356,7 @@ import Testing
         let (m, box) = mask { _ in .none }
         m.scan = { _ in .init(rects: [], capped: true) }
         var logs: [String] = []
-        m.onLog = { logs.append($0) }
+        m.onLog = { logs.append($0.text) }
         _ = m.verdict(.screen(front: 42))
         box.queued.removeFirst()()
         box.t = 1

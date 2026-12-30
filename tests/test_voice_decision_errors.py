@@ -21,16 +21,24 @@ def answer(probability):
 def run_file(tmp_path, monkeypatch, *decisions):
     _fake_capture(monkeypatch)
     path = tmp_path / "request.wav"
-    # 300 ms of voiced PCM and enough silence for the VAD to close each utterance.
-    speech = b"\x00\x20" * 4800 + bytes(19200)
+    # 300 ms of voiced PCM and enough silence for the VAD to close each
+    # utterance (1 s: past its adaptive end of speech, audio/vad.py).
+    speech = b"\x00\x20" * 4800 + bytes(32000)
     audio.write_wav(path, speech * len(decisions) or bytes(19200), 16_000)
     chunks = audio.wav_chunks
     monkeypatch.setattr(audio, "wav_chunks", lambda path, realtime: chunks(path, realtime=False))
     decide = AsyncMock(side_effect=decisions)
     monkeypatch.setattr("freefall.decide.get_decider", lambda *args: SimpleNamespace(decide=decide))
-    monkeypatch.setattr("freefall.tasks.TaskStore", Mock())
+    store = Mock()
+    store.return_value.unfinished.return_value = []
+    monkeypatch.setattr("freefall.tasks.TaskStore", store)
     monkeypatch.setattr("freefall.telemetry.Telemetry", Mock())
-    run = AsyncMock(return_value=RunResult(status="done"))
+
+    async def run(task, *, under_lock=None):
+        under_lock()  # as the real run does: the CLI registers its request there
+        return RunResult(status="done")
+
+    run = AsyncMock(side_effect=run)
     monkeypatch.setattr("freefall.brain.Brain.run", run)
     cfg = Config(
         provider="fake:demo",
@@ -75,5 +83,6 @@ def test_later_addressed_speech_can_still_start_a_task(tmp_path, monkeypatch, ca
     code, run = run_file(tmp_path, monkeypatch, TimeoutError(), answer(1.0))
     out = capsys.readouterr().out
     assert code == 0, out
-    run.assert_awaited_once_with("next request")
+    run.assert_awaited_once()
+    assert run.await_args.args == ("next request",)
     assert "voice decision failed" not in out and "private-transcript" not in out

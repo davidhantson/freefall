@@ -29,10 +29,13 @@ public enum DiagnosticReport {
         public var lastTask: LastTask?
         /// The problem the app showed last (its own words), if any.
         public var lastProblem: String?
+        /// Current capture hold/failure as observed by this process.
+        public var captureProblem: String?
 
         public init(appVersion: String, macOS: String, macModel: String, mode: String, captureMode: String,
                     provider: String, model: String, modelKey: String, brain: String,
-                    permissions: InputReadiness.Permissions, lastTask: LastTask? = nil, lastProblem: String? = nil) {
+                    permissions: InputReadiness.Permissions, lastTask: LastTask? = nil, lastProblem: String? = nil,
+                    captureProblem: String? = nil) {
             self.appVersion = appVersion
             self.macOS = macOS
             self.macModel = macModel
@@ -45,6 +48,7 @@ public enum DiagnosticReport {
             self.permissions = permissions
             self.lastTask = lastTask
             self.lastProblem = lastProblem
+            self.captureProblem = captureProblem
         }
     }
 
@@ -82,7 +86,7 @@ public enum DiagnosticReport {
         out.append("Mac: \(f.macModel)")
         out.append("Mode: \(f.mode), capture: \(f.captureMode)")
         out.append("Model: \(clean(f.provider)) / \(clean(f.model)), key: \(f.modelKey)")
-        out.append("Brain: \(clean(f.brain))")
+        out.append("Brain: \(clean(withoutURLSecrets(f.brain)))")
         let p = f.permissions
         out.append("Screen Recording: preflight \(onOff(p.screenRecording)), frames seen \(yesNo(p.screenFramesSeen))")
         out.append("Accessibility: \(onOff(p.accessibility))")
@@ -90,7 +94,10 @@ public enum DiagnosticReport {
         if let t = f.lastTask {
             out.append(String(format: "Last task: %@, %@ mode, %d steps, %.1f s", t.state, t.mode, t.steps, t.seconds))
         }
-        if let problem = f.lastProblem { out.append("Last problem: \(clean(problem))") }
+        if let problem = f.captureProblem { out.append("Current capture problem: \(clean(problem))") }
+        if let problem = f.lastProblem, problem != f.captureProblem {
+            out.append("Last problem shown (may be historical): \(clean(problem))")
+        }
         for log in logs {
             let kept = safeLines(log.text, secrets: secrets, home: home)
             out.append("")
@@ -179,6 +186,36 @@ public enum DiagnosticReport {
         t = t.replacingOccurrences(of: #"(^|[\s(\[=:])'(?:[^'\\]|\\.?)*(?:'|$)"#, with: "$1'…'",
                                    options: .regularExpression)
         return t
+    }
+
+    /// Every ws, wss, http or https URL in `text` (up to a space, quote or
+    /// bracket) with its user and password and its whole query and fragment
+    /// cut: a brain URL can carry a token
+    /// in any query key (`?t=`, not only the names `BrainLaunch.redact`
+    /// knows) or as `user:password@`. Scheme, host, port and path stay.
+    public static func withoutURLSecrets(_ text: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"(?i)\b(?:wss?|https?)://[^\s"'<>()]*"#) else { return text }
+        var out = text
+        for m in re.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let r = Range(m.range, in: out) else { continue }
+            out.replaceSubrange(r, with: addressOnly(String(out[r])))
+        }
+        return out
+    }
+
+    /// `scheme://user:password@host:port/path?query#fragment` as
+    /// `scheme://host:port/path`. The userinfo is cut first, through the
+    /// last @ in the URL: a raw ?, # or / in a hand-typed password would end
+    /// a shorter reading early and leave part of it. An @ later in a path or
+    /// query also counts, so such a URL shows less of itself, never a
+    /// password.
+    static func addressOnly(_ url: String) -> String {
+        guard let sep = url.range(of: "://") else { return url }
+        let scheme = url[..<sep.upperBound]
+        var rest = url[sep.upperBound...]
+        if let at = rest.lastIndex(of: "@") { rest = rest[rest.index(after: at)...] }
+        if let cut = rest.firstIndex(where: { $0 == "?" || $0 == "#" }) { rest = rest[..<cut] }
+        return String(scheme) + rest
     }
 
     static func onOff(_ b: Bool) -> String { b ? "on" : "off" }

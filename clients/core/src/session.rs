@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, TypedCheck};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, AxNode, CaptureScope, FrameGuard, TargetBinding};
+use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
-use crate::transport::{Incoming, Transport};
+use crate::transport::{Incoming, Transport, deadline_after};
 use crate::typed::without_typed_text;
 
 #[derive(Debug, Clone)]
@@ -90,6 +91,46 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Names the planner and users give the apps the real set shares, by the
+/// process name a session binds (`--private`): the planner writes
+/// `open "Calculator"` for the `CalculatorApp` it sees. Only decides whether
+/// an `open` names the app already shared; it never widens what is shared.
+const APP_NAMES: [(&str, &[&str]); 7] = [
+    ("calculatorapp", &["calculator", "calc", "calculatrice"]),
+    (
+        "systemsettings",
+        &["settings", "windows settings", "paramètres", "parametres"],
+    ),
+    (
+        "explorer",
+        &[
+            "file explorer",
+            "windows explorer",
+            "explorateur de fichiers",
+            "explorateur",
+        ],
+    ),
+    ("notepad", &["bloc-notes", "bloc notes"]),
+    ("gnome-calculator", &["calculator"]),
+    ("gnome-text-editor", &["text editor"]),
+    ("nautilus", &["files"]),
+];
+
+/// Whether `open "name"` names the app bound as `target`.
+fn names_app(name: &str, target: &str) -> bool {
+    let norm = |s: &str| {
+        // `--private C:\Windows\System32\notepad.exe` is the app `notepad`.
+        let s = s.trim().rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+        let s = s.strip_suffix(".exe").unwrap_or(&s).to_string();
+        s.strip_prefix("the ").unwrap_or(&s).trim().to_string()
+    };
+    let (name, target) = (norm(name), norm(target));
+    name == target
+        || APP_NAMES
+            .iter()
+            .any(|(process, names)| *process == target && names.contains(&name.as_str()))
+}
+
 /// A key name as the planner reads it: Return or Space, under any alias.
 fn submit_key(key: &str) -> Option<&'static str> {
     match key {
@@ -133,8 +174,24 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-const KEEP_FRAMES: usize = 16;
+/// Frames a pointer line can still name. Frames go out up to 4 times a
+/// second and a model can think for a minute, so a click planned on any of
+/// these still maps (public #2741). Only a mapping is kept (about 40 bytes a
+/// frame). In full-screen Drive mode the input backend checks that the window
+/// and control under the point are still the ones of that frame before it
+/// clicks (`Input::check_frame`); Private and Background mode stay on the
+/// bound target.
+pub const KEEP_FRAMES: usize = 256;
+/// Frames keys and text into a password field may still name: the newest 16,
+/// as before KEEP_FRAMES was raised. Credentials are only typed against a
+/// frame the user just saw.
+pub const SECRET_KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+/// How long after a command a focus read is sent again: the brain counts a
+/// `client.state` focus only once it arrives 1.2 s after a line that may
+/// have moved focus (`FOCUS_REPORT_LAG_S` in server/dispatch.py), plus room
+/// for the result to reach it.
+pub const FOCUS_SETTLE: Duration = Duration::from_millis(1500);
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -143,6 +200,22 @@ const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Che
 struct InputRefusal {
     cmd_id: String,
     hint: &'static str,
+}
+
+/// A posted line's `observed` with its typed-text read-back (public #3454):
+/// `verified: true` when a fresh read showed the text, `verified: false` and
+/// `unverified: <reason>` when the text went out but nothing showed that it
+/// arrived. Absent when the line typed nothing the backend reads back.
+fn typed_observed(mut observed: Value, check: Option<TypedCheck>) -> Value {
+    match check {
+        Some(TypedCheck::Verified) => observed["verified"] = json!(true),
+        Some(TypedCheck::Unverified(why)) => {
+            observed["verified"] = json!(false);
+            observed["unverified"] = json!(why);
+        }
+        None => {}
+    }
+    observed
 }
 
 /// Only attribute refusals when the plan identifies exactly one input family.
@@ -176,11 +249,17 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    /// Only ax.query needs the mask, and it always uses the newest frame.
+    last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    /// The last table sent, its gate-only rows (`privacy::gate_table`), and
+    /// the frame size: the same again goes out as `unchanged`.
+    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
+    /// Successful Background actions not yet answered with a fresh frame (public #549).
+    background_actions: u8,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
@@ -205,7 +284,30 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// The id of the last command this client ran (`ax_focus.after_cmd`).
+    last_ran: Option<String>,
+    /// When it ran, and whether the focus read since was sent once that long
+    /// ago that the brain counts it (`FOCUS_SETTLE`).
+    last_ran_at: Option<Instant>,
+    focus_settled: bool,
+    /// The `ax_focus` of the last `client.state` sent (None: none, as before
+    /// the first report).
+    reported_focus: Option<AxFocus>,
+    /// What [`Client::keep_alive`] read and did not act on, oldest first;
+    /// `pump` hands it over before reading the socket again.
+    unread: VecDeque<Result<Incoming, String>>,
+    /// The hold reported in `client.state` while the Private-mode target has
+    /// no window on screen: the reason and since when (public #3401).
+    frames_held: Option<(String, f64)>,
 }
+
+/// `frames_held` while the Private-mode target has no window on screen. X11
+/// and Windows list a minimized window and one on another desktop alike.
+pub const WINDOW_AWAY: &str = "the window is minimized or on another desktop";
+
+/// Messages `keep_alive` holds at most; past that it stops reading (TCP holds
+/// the brain back) until `pump` catches up.
+const KEEP_UNREAD: usize = 256;
 
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
@@ -219,11 +321,13 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            last_keep: None,
             guard,
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
+            background_actions: 0,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -236,6 +340,29 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            last_ran: None,
+            last_ran_at: None,
+            focus_settled: true,
+            reported_focus: None,
+            unread: VecDeque::new(),
+            frames_held: None,
+        }
+    }
+
+    /// Read the brain socket for up to `timeout` without acting on anything:
+    /// reading is what answers the brain's keepalive pings (the WebSocket
+    /// library sends the pong on its next read). What arrives is held for
+    /// `pump`, so a wait outside the session loop (the consent question) keeps
+    /// the session open and acts on nothing before the user said yes. Stops
+    /// reading once the brain closed or the socket failed.
+    pub fn keep_alive(&mut self, timeout: Duration) {
+        if self.unread.len() >= KEEP_UNREAD || matches!(self.unread.back(), Some(Ok(Incoming::Closed)) | Some(Err(_))) {
+            return;
+        }
+        match self.t.recv(timeout) {
+            Ok(None) => {}
+            Ok(Some(m)) => self.unread.push_back(Ok(m)),
+            Err(e) => self.unread.push_back(Err(e)),
         }
     }
 
@@ -245,6 +372,18 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    fn record_action(&mut self) {
+        if self.cfg.mode == Mode::Background {
+            self.background_actions = self.background_actions.saturating_add(1);
+        }
+    }
+
+    /// Successful Background actions since the last call, including those
+    /// before a refusal (public #549: each gets a fresh frame).
+    pub(crate) fn take_background_actions(&mut self) -> u8 {
+        std::mem::take(&mut self.background_actions)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -304,10 +443,14 @@ impl<T: Transport> Client<T> {
             create.owner_nonce = Some(nonce);
         }
         self.send(ev::SESSION_CREATE, &create)?;
-        let deadline = Instant::now() + timeout;
+        // No arithmetic that can panic (public #3210): a huge timeout does
+        // not overflow the deadline, and the time left is zero, not a panic,
+        // when the deadline passes between the check and the subtraction.
+        let deadline = deadline_after(timeout);
+        let left = || deadline.saturating_duration_since(Instant::now());
         let Some(expected) = expected else {
             while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
+                let event = self.pump(left()).map_err(another_freefall)?;
                 if let Some(BrainEvent::SessionCreated(c)) = event {
                     return Ok(c);
                 }
@@ -320,7 +463,7 @@ impl<T: Transport> Client<T> {
         // in the Mac app. A brain started with a token closes a session that
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
-            let text = match self.t.recv(deadline - Instant::now()) {
+            let text = match self.t.recv(left()) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
@@ -361,12 +504,24 @@ impl<T: Transport> Client<T> {
             Ok(p) => p,
             Err(why) => {
                 self.log.push(format!("no frame: {why:?}"));
+                // Tell the brain at once: its last picture is old now. Its
+                // settle waits 1.5 s after an action and the next turn
+                // starts right after, so a later report came too late for
+                // a window minimized just after a press (public #3401).
+                if self.frames_held.is_none() {
+                    self.frames_held = Some((WINDOW_AWAY.into(), self.now()));
+                    let held = self.b.input.held();
+                    self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
+                }
                 return Ok(false);
             }
         };
         if self.cfg.hide_password_managers {
             // Read before the grab; the backend reads again after it (CapturePlan::hidden_after_grab).
-            plan.hide = privacy::hidden_rects(&self.b.capture.password_manager_windows(), plan.region);
+            plan.hide = privacy::hidden_rects(
+                &self.b.capture.password_manager_windows_for(plan.target_pid),
+                plan.region,
+            );
             plan.hide_password_managers = true;
         }
         // Commands run in this same loop, so every input acknowledged so far
@@ -377,6 +532,12 @@ impl<T: Transport> Client<T> {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
+        }
+        if self.frames_held.take().is_some() {
+            // The clear goes out before the frame: the brain counts only
+            // frames that arrive after it as fresh.
+            let held = self.b.input.held();
+            self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
         }
         self.seq += 1;
         let seq = self.seq;
@@ -403,8 +564,13 @@ impl<T: Transport> Client<T> {
                 frame: size,
             },
         ));
+        self.last_keep = plan.keep;
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
+        }
+        if self.checks_frame_layout() {
+            let oldest = self.frames.front().map_or(seq, |(s, _)| *s);
+            self.b.input.frame_sent(seq, oldest);
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
@@ -414,8 +580,10 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        self.report_focus(&tree, target)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
+        let offscreen = privacy::gate_table(&tree, target, size, &elements);
+        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -425,9 +593,14 @@ impl<T: Transport> Client<T> {
                     table,
                     frame_seq: seq,
                     frame: size,
+                    app: None,
+                    covered: None,
                     elements: None,
                     truncated: None,
                     unchanged: Some(true),
+                    offscreen: None,
+                    read_t: None,
+                    menu_bar: None,
                 },
             );
         }
@@ -437,16 +610,22 @@ impl<T: Transport> Client<T> {
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
+        self.last_table = Some((elements.clone(), offscreen.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
                 table,
                 frame_seq: seq,
                 frame: size,
+                app: None,
+                covered: None,
                 elements: Some(elements),
                 truncated: truncated.then_some(true),
                 unchanged: None,
+                offscreen: (!offscreen.is_empty()).then_some(offscreen),
+                // Not stamped here: the brain then pairs as before.
+                read_t: None,
+                menu_bar: None,
             },
         )
     }
@@ -456,7 +635,11 @@ impl<T: Transport> Client<T> {
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let incoming = match self.unread.pop_front() {
+            Some(unread) => Some(unread?),
+            None => self.t.recv(timeout)?,
+        };
+        let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
@@ -504,12 +687,16 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
+                let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
+                    (Some(target), Some((_, m))) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        let windows = self
+                            .last_keep
+                            .as_ref()
+                            .map(|rects| rects.iter().map(|&r| m.mask_rect(r)).collect());
+                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame), windows)
                     }
-                    _ => (Vec::new(), None),
+                    _ => (Vec::new(), None, None),
                 };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
@@ -522,6 +709,8 @@ impl<T: Transport> Client<T> {
                         app,
                         elements,
                         frame,
+                        windows,
+                        table: None,
                     },
                 )?;
             }
@@ -566,6 +755,9 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        self.last_ran = Some(c.cmd_id.clone());
+        self.last_ran_at = Some(Instant::now());
+        self.focus_settled = false;
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -629,6 +821,14 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        if mapping.is_some()
+            && self.checks_frame_layout()
+            && let Some(seq) = c.frame_seq.or(c.seq)
+        {
+            // Full-screen Drive: the click goes to whatever is under the
+            // point now, on a frame up to KEEP_FRAMES old.
+            self.b.input.check_frame(seq, &events)?;
+        }
         // Fail closed: typing into a password field needs the user's yes on
         // this very line, whatever the brain could name. Nothing is typed;
         // the brain asks and sends the line again with `confirmed`.
@@ -640,10 +840,15 @@ impl<T: Transport> Client<T> {
         // lines stay refused even with the yes, as before keys and text ran
         // without their frame: credentials are only typed against the frame
         // the user saw. Keys and text into any other field still run.
-        let frame_retained = c
-            .frame_seq
-            .or(c.seq)
-            .is_some_and(|seq| self.frames.iter().any(|(s, _)| *s == seq));
+        // Only the newest SECRET_KEEP_FRAMES count here, however many frames
+        // pointer lines may name.
+        let frame_retained = c.frame_seq.or(c.seq).is_some_and(|seq| {
+            self.frames
+                .iter()
+                .rev()
+                .take(SECRET_KEEP_FRAMES)
+                .any(|(s, _)| *s == seq)
+        });
         if mapping.is_none()
             && !frame_retained
             && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
@@ -656,6 +861,12 @@ impl<T: Transport> Client<T> {
             return Err(privacy::SECURE_FIELD.into());
         }
         let via = self.post(&c.cmd_id, &events, target)?;
+        if !matches!(
+            line,
+            Line::Move { .. } | Line::Release { .. } | Line::Scroll { dx: 0, dy: 0, .. }
+        ) {
+            self.record_action();
+        }
         match line {
             Line::Click { x, y, .. } | Line::Double { x, y } => {
                 self.clicked = Some(((x, y), mapping.expect("click requires a frame mapping")));
@@ -663,7 +874,13 @@ impl<T: Transport> Client<T> {
             }
             _ => {}
         }
-        Ok(json!({ "via": via }))
+        Ok(typed_observed(json!({ "via": via }), self.b.input.take_typed_check()))
+    }
+
+    /// Full-screen Drive mode: pointer input lands on whatever window is
+    /// under the point, not on a bound target.
+    fn checks_frame_layout(&self) -> bool {
+        self.cfg.mode == Mode::Drive && self.binding().is_none()
     }
 
     fn post(
@@ -773,14 +990,38 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
+    /// that app (`Notepad` is `notepad.exe`, `Calculator` is the
+    /// `CalculatorApp` it is shared as). Dry-run plans it. The shared app is
+    /// open while its bound process runs (the Windows client opens it at the
+    /// start when it was not), so that answers `already-open` instead
+    /// of a refusal the planner kept working around. Anything else: the
+    /// clients have no launcher, so acting says so instead of acknowledging it.
     fn open(&self, name: &str) -> Result<Value, String> {
-        let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
+        if let CaptureScope::Private {
+            name: target, binding, ..
+        } = &self.cfg.scope
         {
-            return Err("off_target_app".into());
+            if !names_app(name, target) {
+                return Err("off_target_app".into());
+            }
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+            }
+            if self.b.probe.start_time(binding.pid) != Some(binding.start_time) {
+                return Err("target_exited: target exited or its pid was reused".into());
+            }
+            // A live process is not enough: a Store app can stay suspended
+            // with no window after it was closed (second opinion).
+            let shown = self
+                .b
+                .capture
+                .windows()
+                .iter()
+                .any(|w| w.owner == *binding && w.on_screen);
+            if !shown {
+                return Err("target_not_shown: the shared app has no window on screen".into());
+            }
+            return Ok(json!({ "via": "already-open" }));
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
@@ -863,8 +1104,6 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        // Focus moves to this element (or stays where it was if acting fails).
-        self.clicked = None;
         let secure = current.role == privacy::SECURE_ROLE;
         if secure && let AxAction::Insert(text) = &action {
             // Never typed into without the user's yes on this line. With it:
@@ -874,13 +1113,26 @@ impl<T: Transport> Client<T> {
                 return Err(privacy::SECURE_FIELD.into());
             }
             self.b.ax.act(target, &current, &AxAction::Focus)?;
+            self.clicked = None;
             self.secure_focus = true;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
+            self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
         let via = self.b.ax.act(target, &current, &action)?;
-        self.secure_focus = secure;
+        // Only an action that actually focuses an element moves keyboard focus.
+        // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)
+        // and Invoke/Toggle/DoAction (`ax-press`) can act without moving focus
+        // out of a previously clicked or focused password field.
+        if secure {
+            self.clicked = None;
+            self.secure_focus = true;
+        } else if via == "ax-focus" {
+            self.clicked = None;
+            self.secure_focus = false;
+        }
+        self.record_action();
         Ok(json!({ "via": via, "element": read_back }))
     }
 
@@ -937,8 +1189,44 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: self.reported_focus.clone(),
+            frames_held: self.frames_held.as_ref().map(|(why, _)| why.clone()),
+            frames_held_since: self.frames_held.as_ref().map(|(_, since)| *since),
         };
         self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// Tell the brain what has keyboard focus in the bound target, read from
+    /// the tree of the frame just captured: `client.state` `ax_focus` with the
+    /// element's role and name, never its value, and `after_cmd`, the last
+    /// command run before the read (the brain ignores a report older than a
+    /// line that may have moved focus). Sent when it changed, and once more
+    /// on the first frame `FOCUS_SETTLE` after the last command: the brain
+    /// does not count a report that arrives sooner after a line that may have
+    /// moved focus, and would never get a later one. Without it the
+    /// gate cannot tell what Space or Return would press, so every typed
+    /// space asked and a headless client refused it (public #3003, #1966).
+    /// A report without `ax_focus` (nothing of the target has focus) clears
+    /// the brain's last one. The pointer is not tracked here: it is sent as
+    /// (0, 0), which the brain does not read (a request's pointer comes with
+    /// the request).
+    fn report_focus(&mut self, tree: &[AxNode], target: TargetBinding) -> Result<(), String> {
+        let focus = privacy::focused_element(tree, target).map(|(role, title)| AxFocus {
+            role,
+            title,
+            context: None,
+            after_cmd: self.last_ran.clone(),
+            bundle: None,
+        });
+        let settled = self.last_ran_at.is_none_or(|t| t.elapsed() >= FOCUS_SETTLE);
+        let resend = !self.focus_settled && settled && focus.is_some();
+        if self.reported_focus == focus && !resend {
+            return Ok(());
+        }
+        self.reported_focus = focus;
+        self.focus_settled = settled;
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, None)
     }
 
     /// The CLI prints these once at exit, after releasing input.
@@ -959,6 +1247,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_typed_lines_read_back_is_named_in_observed() {
+        let base = || json!({ "via": "pid-events" });
+        assert_eq!(typed_observed(base(), None), base());
+        assert_eq!(
+            typed_observed(base(), Some(TypedCheck::Verified)),
+            json!({ "via": "pid-events", "verified": true })
+        );
+        assert_eq!(
+            typed_observed(base(), Some(TypedCheck::Unverified("read_failed"))),
+            json!({ "via": "pid-events", "verified": false, "unverified": "read_failed" })
+        );
+    }
+
+    #[test]
+    fn an_open_names_the_shared_app_by_its_process_or_its_everyday_name() {
+        // On a Windows test machine: --private CalculatorApp, and the planner wrote open "Calculator".
+        assert!(names_app("Calculator", "CalculatorApp"));
+        assert!(names_app("calculatrice", "CalculatorApp"));
+        assert!(names_app("the Settings", "SystemSettings"));
+        assert!(names_app("File Explorer", "explorer"));
+        assert!(names_app("Bloc-notes", "notepad"));
+        assert!(names_app("notepad.exe", "Notepad"));
+        assert!(names_app(" NOTEPAD ", "notepad.exe"));
+        assert!(
+            names_app("Notepad", r"C:\Windows\System32\notepad.exe"),
+            "--private as a path"
+        );
+        // Never another app, and never the other way round.
+        assert!(!names_app("Calculator", "notepad"));
+        assert!(!names_app("CalculatorApp", "calculator"));
+        assert!(!names_app("Settings", "explorer"));
+        assert!(!names_app("", "notepad"));
+    }
+
+    #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {
         use crate::lines::parse;
         use crate::plan::plan;
@@ -974,5 +1297,49 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    // Public #3210: Client::start never panics on its deadline arithmetic.
+    fn client(token: Option<&str>) -> (Client<crate::transport::MemTransport>, crate::transport::MemTransport) {
+        let (transport, brain) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.owner_token = token.map(str::to_string);
+        (Client::new(cfg, transport, backends), brain)
+    }
+
+    fn created(brain: &mut crate::transport::MemTransport) {
+        let body = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &body))
+            .unwrap();
+    }
+
+    #[test]
+    fn start_with_the_longest_timeout_does_not_overflow() {
+        let (mut c, mut brain) = client(None);
+        created(&mut brain);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.start(Duration::MAX)));
+        assert!(got.is_ok(), "start panicked on Duration::MAX");
+        assert_eq!(got.unwrap().unwrap().session, "s_1");
+    }
+
+    #[test]
+    fn start_with_a_passed_deadline_returns_an_error() {
+        for token in [None, Some("t0ken")] {
+            let (mut c, _brain) = client(token);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.start(Duration::ZERO)));
+            let err = got.expect("start panicked").expect_err("no session.created arrived");
+            assert!(err.contains("no session.created"), "{err}");
+        }
+    }
+
+    #[test]
+    fn start_with_a_silent_brain_returns_an_error_after_its_timeout() {
+        let (mut c, _brain) = client(None);
+        let t0 = Instant::now();
+        let err = c.start(Duration::from_millis(30)).expect_err("nothing was sent");
+        assert!(err.contains("no session.created"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
     }
 }

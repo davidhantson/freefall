@@ -9,7 +9,16 @@ import Testing
 @Suite struct KeyCheckTests {
     @Test func everyKeyProviderHasAFreeCheckWithTheKeyInAHeader() throws {
         for p in BrainLaunch.providers where p.keyAccount != nil {
-            let r = try #require(KeyCheck.request(provider: p.name, key: " sk-test \n"), "\(p.name) has no check")
+            let base = p.name == "Ebi" ? "https://planner.test/v1" : nil
+            let plan = KeyCheck.plan(provider: p.name, key: " sk-test \n", baseURL: base)
+            guard case .send(let r, _) = plan else {
+                Issue.record("\(p.name) has no check")
+                continue
+            }
+            if p.name == "Ebi" {
+                #expect(r.url?.absoluteString == "https://planner.test/v1/models")
+                #expect(KeyCheck.plan(provider: p.name, key: "k") == .saveUnchecked)
+            }
             #expect(r.httpMethod == "GET")
             #expect(r.url?.scheme == "https")
             #expect(r.httpBody == nil)  // no prompt, no screenshot

@@ -6,7 +6,7 @@
 //! time (GetProcessTimes); a process counts as alive only while a zero-timeout
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
-use freefall_client_core::privacy::{TargetBinding, WindowInfo, is_password_manager, visible_vaults};
+use freefall_client_core::privacy::{TargetBinding, WindowInfo, is_password_manager, visible_vaults_for};
 
 /// Which monitor streams a re-enumerated layout invalidates (#748), pure:
 /// a stream (keyed by -(display index + 1)) survives only when its monitor
@@ -103,6 +103,22 @@ pub fn ax_windows(windows: &[(isize, &str)]) -> Vec<isize> {
         .collect()
 }
 
+/// The target's windows a Private-mode frame is captured from, and whose top
+/// one Background keys go through, from its windows in paint order
+/// (`paint_order`) and each window's `class`: the windows UI Automation reads
+/// for it too (`ax_windows`). File Explorer with a folder open shares only its
+/// folder windows: the desktop and the taskbars it also owns refuse a capture
+/// item, and the desktop, its largest window, failed the whole frame (public
+/// #3285); read, they would show the desktop's icons and file names, not the
+/// folder the user chose. The taskbar is always on top, so keys went through
+/// its thread instead of the folder window's.
+pub fn shared_windows(order: Vec<(isize, [f64; 4])>, class: impl Fn(isize) -> String) -> Vec<(isize, [f64; 4])> {
+    let classes: Vec<(isize, String)> = order.iter().map(|(h, _)| (*h, class(*h))).collect();
+    let named: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+    let keep = ax_windows(&named);
+    order.into_iter().filter(|(h, _)| keep.contains(h)).collect()
+}
+
 /// The image path names the Store frame host (any folder, any case).
 pub fn is_frame_host_image(image_path: &str) -> bool {
     image_path
@@ -169,23 +185,36 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
 
 /// On-screen windows of password managers (privacy::is_password_manager), by
 /// the image path of the app that owns each window (`exe`) and its title.
-/// Frames black them out, in full screen and in Private mode.
-pub fn password_manager_rects(
+/// Frames black them out, in full screen and in Private mode. With
+/// `target_pid` (Private mode), a vault of that process is covered only by
+/// its own windows: other apps' windows are not in the frame.
+pub fn password_manager_rects_for(
     raws: &[RawWindow],
+    target_pid: Option<u32>,
     exe: &dyn Fn(u32) -> Option<String>,
     title: &dyn Fn(isize) -> String,
 ) -> Vec<[f64; 4]> {
     // EnumWindows lists top first: each vault loses the parts that opaque,
-    // captured windows in front of it cover (privacy::visible_vaults).
-    visible_vaults(
+    // captured windows in front of it cover (privacy::visible_vaults_for).
+    visible_vaults_for(
         raws,
         |w| {
             let (pid, _) = owner(w);
             w.on_screen() && is_password_manager(&exe(pid).unwrap_or_default(), &title(w.hwnd))
         },
         |w| w.on_screen() && !w.see_through && !w.excluded_from_capture,
+        |w| target_pid.is_some_and(|pid| owner(w).0 == pid),
+        target_pid.is_some(),
         RawWindow::rect,
     )
+}
+
+pub fn password_manager_rects(
+    raws: &[RawWindow],
+    exe: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> Vec<[f64; 4]> {
+    password_manager_rects_for(raws, None, exe, title)
 }
 
 /// The target's windows to capture in Private mode, bottom first (paint
@@ -378,20 +407,25 @@ pub fn background_key_target(
     Ok(KeyTarget::TopFallback(fallback))
 }
 
+/// The file name of `path` without its final `.exe`: only `.exe` or `.EXE`
+/// (the 0.2.0 rule), or with `any_case` also `.Exe`, `.eXe` and the rest.
+fn exe_stem(path: &str, any_case: bool) -> &str {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    match file.rsplit_once('.') {
+        Some((stem, ext)) if ext == "exe" || ext == "EXE" || (any_case && ext.eq_ignore_ascii_case("exe")) => stem,
+        _ => file,
+    }
+}
+
 /// `--private NAME`: the executable's file stem, case-insensitive
-/// (`notepad`, `Notepad.exe` and a full path all match notepad.exe).
+/// (`notepad`, `Notepad.exe`, `NOTEPAD.Exe` and a full path all match
+/// notepad.exe). Every pair the 0.2.0 rule matched still matches, so a
+/// mixed-case suffix only adds apps, never loses one.
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
-    let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
-    let stem = file
-        .strip_suffix(".exe")
-        .or_else(|| file.strip_suffix(".EXE"))
-        .unwrap_or(file);
-    let want = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    let want = want
-        .strip_suffix(".exe")
-        .or_else(|| want.strip_suffix(".EXE"))
-        .unwrap_or(want);
-    !want.is_empty() && stem.eq_ignore_ascii_case(want)
+    [false, true].into_iter().any(|any_case| {
+        let want = exe_stem(name, any_case);
+        !want.is_empty() && exe_stem(image_path, any_case).eq_ignore_ascii_case(want)
+    })
 }
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
@@ -629,6 +663,133 @@ mod tests {
         assert_eq!(
             password_manager_rects(&raws, &exe, &title),
             vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+    }
+
+    #[test]
+    fn private_mode_target_vaults_are_not_covered_by_other_apps_windows() {
+        // Top first: another app's opaque window over 1Password (pid 11) and
+        // over Explorer's Credential Manager (pid 12). Scoped to the vault's
+        // own process, the other app covers nothing; unscoped both are hidden.
+        let raws = vec![
+            raw(1, 10, [0, 0, 800, 600]),
+            raw(2, 11, [100, 100, 500, 400]),
+            raw(3, 12, [0, 0, 100, 100]),
+        ];
+        let exe = |pid: u32| {
+            Some(
+                match pid {
+                    10 => r"C:\fixture\Safari.exe",
+                    11 => r"C:\fixture\1Password.exe",
+                    _ => r"C:\Windows\explorer.exe",
+                }
+                .to_string(),
+            )
+        };
+        let title = |hwnd: isize| {
+            if hwnd == 3 {
+                "Credential Manager".into()
+            } else {
+                String::new()
+            }
+        };
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(11), &exe, &title),
+            vec![[100.0, 100.0, 400.0, 300.0]]
+        );
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(12), &exe, &title),
+            vec![[0.0, 0.0, 100.0, 100.0]]
+        );
+        assert!(password_manager_rects(&raws, &exe, &title).is_empty());
+    }
+
+    #[test]
+    fn private_mode_normal_target_still_covers_a_background_vault() {
+        // Top first: the FixtureApp target (pid 10) over the right part of a
+        // 1Password window (pid 11). Its pixels are in the Private-mode
+        // frame, so it still covers the vault; the left part is blacked out.
+        let raws = vec![raw(1, 10, [200, 0, 600, 400]), raw(2, 11, [0, 0, 400, 300])];
+        let exe = |pid: u32| {
+            Some(
+                if pid == 10 {
+                    r"C:\fixture\FixtureApp.exe"
+                } else {
+                    r"C:\fixture\1Password.exe"
+                }
+                .to_string(),
+            )
+        };
+        let title = |_| String::from("FixtureApp");
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(10), &exe, &title),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        let covered = vec![raw(1, 10, [-10, -10, 500, 500]), raw(2, 11, [0, 0, 400, 300])];
+        assert!(password_manager_rects_for(&covered, Some(10), &exe, &title).is_empty());
+    }
+
+    #[test]
+    fn private_mode_store_password_manager_matches_through_owner_not_frame_host() {
+        // A Store password manager is drawn in an ApplicationFrameHost.exe
+        // frame; owner() attributes the frame to the app's CoreWindow process.
+        let host_pid = 500;
+        let store_pid = 42;
+        let other_store_pid = 43;
+        let store_frame = |hwnd, app_pid, core, bounds| RawWindow {
+            class: FRAME_HOST_CLASS.into(),
+            frame_host: true,
+            hosted: vec![(CORE_WINDOW_CLASS.into(), app_pid, core)],
+            ..raw(hwnd, host_pid, bounds)
+        };
+        let exe = |pid: u32| {
+            Some(
+                if pid == host_pid {
+                    r"C:\Windows\System32\ApplicationFrameHost.exe"
+                } else if pid == store_pid {
+                    r"C:\Program Files\WindowsApps\Microsoft.1Password_8wekyb3d8bbwe\1Password.exe"
+                } else if pid == other_store_pid {
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_8wekyb3d8bbwe\CalculatorApp.exe"
+                } else {
+                    r"C:\fixture\Safari.exe"
+                }
+                .to_string(),
+            )
+        };
+        let title = |_| String::new();
+        let vault = store_frame(1, store_pid, 11, [0, 0, 400, 300]);
+
+        // Private mode targets the Store password manager: another app's
+        // opaque window and another Store app's frame in front of it (both
+        // drawn by the same ApplicationFrameHost.exe) cover nothing.
+        let raws = vec![
+            raw(2, 10, [0, 0, 800, 600]),
+            store_frame(3, other_store_pid, 13, [0, 0, 800, 600]),
+            vault.clone(),
+        ];
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(store_pid), &exe, &title),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+
+        // Targeting the raw ApplicationFrameHost.exe pid is not the Store
+        // app: the vault is covered as in non-target mode.
+        let raws = vec![raw(2, 10, [200, 0, 600, 400]), vault.clone()];
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(host_pid), &exe, &title),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        assert_eq!(
+            password_manager_rects(&raws, &exe, &title),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+
+        // The target app's own opaque Store window in front covers the
+        // overlapping part of the vault (and is itself masked).
+        let raws = vec![store_frame(4, store_pid, 14, [200, 0, 400, 300]), vault];
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(store_pid), &exe, &title),
+            vec![[200.0, 0.0, 200.0, 300.0], [0.0, 0.0, 200.0, 300.0]]
         );
     }
 
@@ -910,6 +1071,79 @@ mod tests {
         assert_eq!(first_window(&[0, 0, 0], 1), 1, "the topmost window last");
     }
 
+    /// The 0.2.0 matcher, kept to check the new one against.
+    fn exe_matches_0_2_0(image_path: &str, name: &str) -> bool {
+        let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+        let stem = file
+            .strip_suffix(".exe")
+            .or_else(|| file.strip_suffix(".EXE"))
+            .unwrap_or(file);
+        let want = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        let want = want
+            .strip_suffix(".exe")
+            .or_else(|| want.strip_suffix(".EXE"))
+            .unwrap_or(want);
+        !want.is_empty() && stem.eq_ignore_ascii_case(want)
+    }
+
+    #[test]
+    fn private_only_adds_apps_never_loses_one() {
+        // Every executable name and every --private name built from these
+        // stems and suffixes, bare and as a full path: whatever 0.2.0 matched
+        // still matches.
+        let stems = ["notepad", "Notepad", "a.EXe", "a.exe", "a.Exe", "a", "", ".", "x.y"];
+        let suffixes = [
+            "", ".exe", ".EXE", ".Exe", ".eXe", ".exE", ".exe.exe", ".EXe.exe", ".exe.bak",
+        ];
+        let names: Vec<String> = stems
+            .iter()
+            .flat_map(|s| suffixes.iter().map(move |x| format!("{s}{x}")))
+            .flat_map(|n| [n.clone(), format!(r"C:\Program Files\App\{n}"), format!("C:/apps/{n}")])
+            .collect();
+        let mut added = 0;
+        for image in &names {
+            for name in &names {
+                let (old, new) = (exe_matches_0_2_0(image, name), exe_matches(image, name));
+                assert!(
+                    !old || new,
+                    "{image:?} with --private {name:?} matched in 0.2.0 and no longer does"
+                );
+                added += usize::from(new && !old);
+            }
+        }
+        assert!(added > 0, "the mixed-case suffixes add matches");
+        // The pair a stem-only rule drops: an executable whose name ends in
+        // a mixed-case `.EXe`, asked for with `.exe` added.
+        assert!(exe_matches(r"C:\x\a.EXe", "a.EXe.exe"));
+    }
+
+    #[test]
+    fn private_matches_a_full_path_and_a_bare_exe_name_in_any_case() {
+        let image = r"C:\Windows\System32\NOTEPAD.Exe";
+        for name in [
+            "notepad",
+            "Notepad.exe",
+            "notepad.EXE",
+            "NotePad.eXe",
+            r"C:\Windows\System32\notepad.exe",
+            "c:/windows/system32/Notepad.ExE",
+        ] {
+            assert!(exe_matches(image, name), "{name:?}");
+        }
+        assert!(!exe_matches(image, "notepad.com"));
+        assert!(!exe_matches(image, r"C:\Windows\notepad++.exe"));
+    }
+
+    #[test]
+    fn private_matches_a_mixed_case_exe_suffix_on_either_side() {
+        assert!(exe_matches("notepad.exe", "C:/Windows/Notepad.Exe"));
+        assert!(exe_matches(r"C:\Apps\笔记.Pro.eXe", "笔记.pro"));
+        assert!(!exe_matches("editor.exe.bak", "editor"));
+        assert!(!exe_matches("editor.exe.exe", "editor"));
+        // 0.2.0 matched an executable named `.ExE` by that name; it still does.
+        assert!(exe_matches(".ExE", ".ExE"));
+    }
+
     #[test]
     fn finds_the_target_by_executable_name() {
         assert!(exe_matches(r"C:\Windows\System32\notepad.exe", "Notepad"));
@@ -932,6 +1166,7 @@ mod tests {
             })
         };
         assert_eq!(find_target(&list, "notepad", &image).unwrap(), a);
+        assert_eq!(find_target(&list, "Notepad.ExE", &image).unwrap(), a);
         assert!(
             find_target(&list, "word", &image)
                 .unwrap_err()
@@ -1272,7 +1507,7 @@ mod tests {
 
 #[cfg(test)]
 mod shell_tests {
-    use super::{ax_windows, is_shell_window};
+    use super::{ax_windows, is_shell_window, shared_windows};
 
     #[test]
     fn desktop_taskbar_and_desktop_window_classes_are_the_shell() {
@@ -1339,6 +1574,28 @@ mod shell_tests {
         let desktop = [(1, "Progman"), (2, "Shell_TrayWnd")];
         assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
+    }
+
+    #[test]
+    fn private_file_explorer_captures_its_folder_window_not_the_desktop() {
+        // public #3285, Windows 11 23H2: `--private explorer` with one folder
+        // open. The taskbar and the desktop refuse a capture item, and the
+        // desktop is the largest window, so the frame failed at once.
+        let rect = |w: f64, h: f64| [0.0, 0.0, w, h];
+        let order = vec![
+            (1, rect(1536.0, 864.0)), // Progman, bottom
+            (3, rect(753.0, 420.0)),  // CabinetWClass
+            (2, rect(1536.0, 72.0)),  // Shell_TrayWnd, top
+        ];
+        let class = |h: isize| ["", "Progman", "Shell_TrayWnd", "CabinetWClass"][h as usize].to_string();
+        assert_eq!(shared_windows(order.clone(), class), vec![(3, rect(753.0, 420.0))]);
+        // No folder open: unchanged (the desktop is all there is to share).
+        let desktop = vec![order[0], order[2]];
+        assert_eq!(shared_windows(desktop.clone(), class), desktop);
+        // Any other app keeps every window, in paint order.
+        let notepad = vec![(7, rect(800.0, 600.0)), (8, rect(300.0, 200.0))];
+        let classes = |h: isize| if h == 7 { "Notepad" } else { "#32770" }.to_string();
+        assert_eq!(shared_windows(notepad.clone(), classes), notepad);
     }
 }
 

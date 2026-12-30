@@ -39,19 +39,29 @@ import asyncio
 import atexit
 import json
 import os
+import platform
 import re
+import shlex
+import struct
 import subprocess
+import sys
+import time
 from collections import deque
 from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
+from ..commands import MAX_TYPE_CHARS
+from . import winacl
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
-MAX_LINE_CHARS = 2000
+# Room for a full-length `type`: one escape per character of its text, plus
+# the verb, an element id, the quotes and a list number. The parser enforces
+# each verb's own text limit.
+MAX_LINE_CHARS = 2 * MAX_TYPE_CHARS + 32
 
 TOOL_DESCRIPTION = (
     "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
@@ -154,10 +164,10 @@ def codex_error(prefix: str, err: Any, model: str | None) -> str:
         elif model == "":
             out += (
                 ' Freefall asked for no model, so Codex used the model in its own settings (the "model" line in'
-                " ~/.codex/config.toml). Remove that line or set a model your ChatGPT plan includes."
+                " config.toml). Remove that line or set a model your ChatGPT plan includes."
             )
         else:
-            out += ' Set the model to "default", and check the "model" line in ~/.codex/config.toml.'
+            out += ' Set the model to "default", and check the "model" line in the Codex config.toml file.'
     return out
 
 
@@ -165,12 +175,54 @@ def codex_error(prefix: str, err: Any, model: str | None) -> str:
 # Groups whose members can already act as root (macOS): a folder they may write
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
-_SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+_POSIX_SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+# The Codex app bundled with the ChatGPT desktop app (public #2124).
+_CHATGPT_APP_CODEX = "Applications/ChatGPT" + ".app/Contents/Resources/codex-cli/bin"
+# What a Windows command may be: PATHEXT's executable kinds, never a script
+# a file association would open.
+_WIN_EXTS = (".exe", ".cmd", ".bat")
+_NPM_CODEX = "@openai/codex"
+
+
+def _windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _system_path() -> list[str]:
+    if _windows():
+        root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        return [os.path.join(root, "System32"), root]
+    return _POSIX_SYSTEM_PATH
+
+
+def _newest_first(pattern: str) -> list[str]:
+    """Folders matching `pattern`, most recently changed first (versioned installs)."""
+
+    def mtime(p: str) -> float:
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return 0.0
+
+    return sorted(glob(pattern), key=mtime, reverse=True)
 
 
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if _windows():
+        # %LOCALAPPDATA%\OpenAI\Codex\bin\<version>\codex.exe (the Codex
+        # installer, public #282) and npm's %APPDATA%\npm\codex.cmd.
+        local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+        roaming = Path(os.environ.get("APPDATA") or home / "AppData/Roaming")
+        codex_bin = local / "OpenAI/Codex/bin"
+        return [
+            *_newest_first(str(codex_bin / "*")),
+            str(codex_bin),
+            str(roaming / "npm"),
+            str(home / ".local/bin"),
+            str(home / ".cargo/bin"),
+        ]
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -181,11 +233,21 @@ def _candidate_dirs(home: Path) -> list[str]:
         str(home / ".cargo/bin"),
     ]
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
+    # Last: a broken npm Codex earlier is skipped (find_codex runs --version).
+    dirs += ["/" + _CHATGPT_APP_CODEX, str(home / _CHATGPT_APP_CODEX)]
     return dirs
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
+    """Why no CLI can be trusted on this computer, or None. Windows answers
+    from file security descriptors (winacl), POSIX from owners and modes."""
+    if _windows():
+        if winacl.current_user() is None:
+            return (
+                "Freefall could not read this Windows account's identity, so it cannot check who owns "
+                "the Codex CLI. Choose another provider."
+            )
+        return None
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -194,35 +256,262 @@ def ownership_issue() -> str | None:
     return None
 
 
-def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
-    if ownership_issue():
+def _private_group(gid: int) -> bool:
+    """`gid` is this user's own private group: their primary group, named after
+    them, with no member and no other account using it as its primary group.
+    Debian and Ubuntu give every user one and a umask of 002, so files they
+    make are group-writable, yet nobody else can write through that group."""
+    import grp
+    import pwd
+
+    try:
+        me = pwd.getpwuid(os.getuid())
+        group = grp.getgrgid(gid)
+    except KeyError:
         return False
+    if gid != me.pw_gid or group.gr_name != me.pw_name or group.gr_mem:
+        return False
+    # gr_mem never lists who has the group as primary: every account is
+    # read, which is only the whole list when accounts are local.
+    if not _local_accounts_only():
+        return False
+    return all(p.pw_gid != gid or p.pw_uid == me.pw_uid for p in pwd.getpwall())
+
+
+_LOCAL_SOURCES = {"files", "compat", "systemd"}
+
+
+def _local_accounts_only(conf: str = "/etc/nsswitch.conf") -> bool:
+    """Whether every account comes from this machine (nsswitch's passwd line
+    names only files, compat or systemd), so pwd.getpwall() sees them all.
+    LDAP, SSSD, NIS or winbind may list only part, so the answer is no; so
+    is a machine with no nsswitch.conf (macOS)."""
+    try:
+        with open(conf, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        key, _, rest = line.partition("#")[0].partition(":")
+        if key.strip() == "passwd":
+            sources = re.sub(r"\[[^]]*\]", " ", rest).split()
+            return bool(sources) and set(sources) <= _LOCAL_SOURCES
+    return False
+
+
+_ACL_USER, _ACL_GROUP, _ACL_MASK = 0x02, 0x08, 0x10
+
+
+def _acl_lets_others_write(path: Path) -> bool:
+    """A POSIX ACL (system.posix_acl_access, Linux) that gives another user,
+    or a group that is not trusted, write: st_mode does not show those."""
+    try:
+        data = os.getxattr(path, "system.posix_acl_access")
+    except (OSError, AttributeError):
+        return False  # no ACL beyond the mode bits, or no xattrs (macOS)
+    entries = [
+        (
+            int.from_bytes(data[i : i + 2], "little"),
+            int.from_bytes(data[i + 2 : i + 4], "little"),
+            int.from_bytes(data[i + 4 : i + 8], "little"),
+        )
+        for i in range(4, len(data) - 7, 8)
+    ]
+    mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), 0o7)
+    for tag, perm, who in entries:
+        if not perm & mask & 0o2:
+            continue
+        if tag == _ACL_USER and who != os.getuid():
+            return True
+        if tag == _ACL_GROUP and who not in _TRUSTED_GIDS and not _private_group(who):
+            return True
+    return False
+
+
+def _safe_owner(path: Path) -> bool:
+    """Owned by root or this user, not writable by others, and not writable by a
+    group unless it is wheel/admin or (for this user's own files) their private group."""
+    return _owner_refusal(path) is None
+
+
+def _owner_refusal(path: Path) -> str | None:
+    """Why `_safe_owner` says no, naming `path` ("C:\\tools lets Users change
+    it"), or None when it says yes. One rule for both: the lookup trusts
+    exactly what this does not refuse, and doctor shows the refusal."""
+    if ownership_issue():
+        return f"Freefall cannot check who owns {path}"
+    if _windows():
+        acl = winacl.read(str(path))
+        user = winacl.current_user()
+        if acl is None or user is None:
+            return f"Freefall cannot read who may change {path}"
+        why = winacl.refusal(acl[0], acl[1], user, folder=path.is_dir())
+        return f"{path} {why}" if why else None
     try:
         st = path.stat()
     except OSError:
-        return False
-    if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002:
-        return False
-    return not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS
+        return f"Freefall cannot read {path}"
+    if st.st_uid not in (0, os.getuid()):
+        return f"{path} is owned by another account (uid {st.st_uid}), not by you or root"
+    if st.st_mode & 0o002:
+        return f"{path} lets every account change it"
+    if _acl_lets_others_write(path):
+        return f"{path} has an access list entry that lets another account change it"
+    if not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS:
+        return None
+    if st.st_uid == os.getuid() and _private_group(st.st_gid):
+        return None
+    return f"{path} lets its group (gid {st.st_gid}) change it"
+
+
+# A Store app's execution alias in %LOCALAPPDATA%\Microsoft\WindowsApps: a
+# reparse point that only CreateProcess follows, so resolving it fails.
+APPEXECLINK = 0x8000001B
+
+
+def _reparse_tag(p: Path) -> int:
+    try:
+        return getattr(os.lstat(p), "st_reparse_tag", 0)
+    except OSError:
+        return 0
+
+
+def appexeclink_target(data: bytes | None) -> str | None:
+    """The program an execution alias starts, from its reparse data, or None.
+    Layout: tag (u32), data length (u16), reserved (u16), version (u32, 3),
+    then NUL-terminated UTF-16 strings: package family name, app user model
+    ID, the program's absolute path, the app type."""
+    if not data or len(data) < 12:
+        return None
+    tag, length = struct.unpack_from("<IH", data)
+    if tag != APPEXECLINK or struct.unpack_from("<I", data, 8)[0] != 3:
+        return None
+    if length < 4 or 8 + length > len(data):
+        return None
+    try:
+        parts = data[12 : 8 + length].decode("utf-16-le").split("\0")
+    except UnicodeDecodeError:
+        return None
+    target = parts[2] if len(parts) > 3 else ""
+    return target if target and os.path.isabs(target) else None
 
 
 def trusted_executable(path: str | Path) -> str | None:
     """`path` itself (absolute, unresolved) when it is an executable file that
     nobody but root, admins or this user can replace: the file, its folder,
-    and the file and folder a symlink points to. Else None."""
+    and the file and folder a symlink points to. A Store execution alias is
+    trusted only when the alias, its folder and the program it starts pass
+    the same check. Else None."""
+    return _executable_check(path)[0]
+
+
+def executable_refusal(path: str | Path) -> str | None:
+    """Why `trusted_executable` refuses `path`, in words for doctor, or None."""
+    return _executable_check(path)[1]
+
+
+def _executable_check(path: str | Path) -> tuple[str | None, str | None]:
+    """(trusted path, None) or (None, why not)."""
     p = Path(path)
     if not p.is_absolute():
-        return None
+        return None, f"{p} is not an absolute path"
+    if _windows() and p.suffix.lower() not in _WIN_EXTS:
+        return None, f"{p} is not a program (.exe, .cmd or .bat)"
+    if _windows() and _reparse_tag(p) == APPEXECLINK:
+        return _alias_check(p)
     try:
         real = p.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
+    except (OSError, RuntimeError) as e:
+        return None, f"{p} cannot be opened ({getattr(e, 'strerror', None) or e})"
     if not real.is_file() or not os.access(real, os.X_OK):
-        return None
-    if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
-        return str(p)
-    return None
+        return None, f"{real} is not an executable file"
+    checked = {p.parent, real, real.parent}
+    programs: list[Path] = []
+    if _windows() and real.suffix.lower() == ".cmd":
+        folders, programs, complete = _npm_codex_parts(real.parent)
+        if not complete:
+            return None, (
+                f"{p} is npm's Codex launcher, but the @openai/codex-win32-{_win_arch()} package with its "
+                f"codex.exe is not installed beside it (reinstall: npm i -g @openai/codex)"
+            )
+        checked |= folders
+    for x in sorted(checked):
+        why = _owner_refusal(x)
+        if why:
+            return None, why
+    for program in programs:
+        why = executable_refusal(program)
+        if why:
+            return None, why
+    return str(p), None
+
+
+def _alias_check(alias: Path) -> tuple[str | None, str | None]:
+    """A Store execution alias: the alias file and its folder (whoever can
+    change them picks the program), then the program it names, with the
+    same check as any other program. An alias to another alias is refused."""
+    target = appexeclink_target(winacl.reparse_data(str(alias)))
+    if target is None:
+        return None, (
+            f"{alias} is a Windows Store app alias, and Freefall could not read which program it starts; "
+            "set codex_bin or FREEFALL_CODEX_BIN to that program's own path"
+        )
+    for x in (alias.parent, alias):
+        why = _owner_refusal(x)
+        if why:
+            return None, why
+    program = Path(target)
+    if _reparse_tag(program) == APPEXECLINK:
+        return None, f"{alias} is a Windows Store app alias for another alias ({program})"
+    why = executable_refusal(program)
+    if why:
+        return None, f"{alias} is a Windows Store app alias for {program}, and {why}"
+    return str(alias), None
+
+
+def _win_arch() -> str:
+    """The @openai/codex-win32-<arch> package this Windows machine needs."""
+    return "arm64" if platform.machine().upper() in ("ARM64", "AARCH64") else "x64"
+
+
+def _npm_codex_parts(npm: Path) -> tuple[set[Path], list[Path], bool]:
+    """What npm's codex.cmd in `npm` runs, as (files and folders to trust,
+    programs to trust, complete): the node.exe beside it when there is one
+    (else node comes from the trusted PATH), node_modules\\@openai\\codex\\bin\\codex.js,
+    and the native programs codex.js starts from the package's vendor folder
+    or its @openai/codex-win32-* package (nested or hoisted). Whoever can
+    change any of them changes what runs.
+
+    codex.js finds its platform package with require.resolve, which walks
+    every node_modules folder above it, up to C:\\node_modules that any
+    signed-in account can create. So with codex.js present the install is
+    complete only when this machine's package, with a codex.exe, sits nested
+    or hoisted (found before any folder further up), and every node_modules
+    folder on the way up must be trusted too."""
+    modules = npm / "node_modules"
+    pkg = modules / _NPM_CODEX
+    script = pkg / "bin" / "codex.js"
+    paths = {modules, modules / "@openai", pkg, pkg / "bin", script}
+    vendors = [pkg / "vendor"]
+    native_codex: list[Path] = []
+    for parent in (pkg / "node_modules" / "@openai", modules / "@openai"):
+        for native in sorted(parent.glob("codex-win32-*")) if parent.is_dir() else []:
+            paths.add(native)
+            vendors.append(native / "vendor")
+            if native.name == f"codex-win32-{_win_arch()}":
+                native_codex += sorted((native / "vendor").glob("**/codex.exe"))
+    programs = [npm / "node.exe"] if (npm / "node.exe").exists() else []
+    for vendor in vendors:
+        if vendor.is_dir():
+            paths.add(vendor)
+            programs += sorted(vendor.glob("**/*.exe"))
+    complete = True
+    if script.exists():
+        complete = bool(native_codex)
+        # Every node_modules folder Node's lookup passes on its way up.
+        for folder in script.parent.parents:
+            paths.add(folder / "node_modules")
+    return {x for x in paths if x.exists()}, programs, complete
 
 
 def _path_dirs(env: dict[str, str]) -> list[str]:
@@ -239,15 +528,61 @@ def _path_dirs(env: dict[str, str]) -> list[str]:
     return out
 
 
-def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
-    """Absolute path to the user's Codex CLI, or None. Looks only; never installs.
+def _codex_names(env: dict[str, str]) -> list[str]:
+    """The file names a Codex CLI may have: `codex`, or on Windows codex
+    with each executable kind PATHEXT lists, in its order (codex.exe from the
+    Codex installer, codex.cmd from npm)."""
+    if not _windows():
+        return ["codex"]
+    pathext = [e.strip().lower() for e in (env.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";")]
+    return [f"codex{e}" for e in dict.fromkeys(pathext) if e in _WIN_EXTS]
+
+
+PROBE_BUDGET = 5.0  # seconds find_codex may spend running `codex --version`, in all
+_FAILED_PROBE_TTL = 60.0
+_probes: dict[tuple[str, int, int], tuple[bool, float]] = {}
+
+
+def answers_version(codex: str, timeout: float = PROBE_BUDGET, run: Callable[..., Any] | None = None) -> bool:
+    """Whether a found Codex runs at all: `codex --version` exits 0. A broken
+    npm install (its native binary missing) exits 1 on every command and
+    would hide a working Codex later in the search (public #2124).
+
+    find_codex runs on every planning request, so the answer is kept per
+    file (its real path, change time and size): a working Codex is run once
+    per process, a failing one again after a minute."""
+    try:
+        st = os.stat(codex)
+    except OSError:
+        return False
+    key = (os.path.normcase(os.path.realpath(codex)), st.st_mtime_ns, st.st_size)
+    now = time.monotonic()
+    kept = _probes.get(key)
+    if kept and (kept[0] or now - kept[1] < _FAILED_PROBE_TTL):
+        return kept[0]
+    r = (run or _run)([codex, "--version"], timeout=timeout)
+    ok = r is not None and r.returncode == 0
+    _probes[key] = (ok, now)
+    return ok
+
+
+def find_codex(
+    config: Any = None,
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+    works: Callable[[str, float], bool] = answers_version,
+) -> str | None:
+    """Absolute path to the user's Codex CLI, or None. Never installs.
 
     An explicit `codex_bin` / FREEFALL_CODEX_BIN must be an absolute path to
     a trusted executable, and nothing else is tried. Otherwise the usual install
     folders come first, then absolute PATH folders (empty, relative and
     current-folder entries are skipped). Every candidate must pass
-    `trusted_executable`. Callers keep the returned path and use it for every
-    Codex command they run."""
+    `trusted_executable`. When the search finds more than one, the first
+    that passes `works` (`codex --version`, trimmed environment) wins, so a
+    broken install earlier in the search does not hide a working one; one
+    install, or an explicit choice, is never run here. Callers keep the
+    returned path and use it for every Codex command they run."""
     if ownership_issue():
         return None
     env = os.environ if env is None else env
@@ -256,14 +591,95 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
+    found: list[str] = []
+    real: set[str] = set()
+    names = _codex_names(env)
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
-    return None
+        for name in names:
+            exe = trusted_executable(os.path.join(folder, name))
+            # One install reached twice (a symlink, a PATH folder in other
+            # letter case) is one install, not a reason to run it.
+            same = exe and os.path.normcase(os.path.realpath(exe))
+            if exe and same not in real:
+                real.add(same)
+                found.append(exe)
+    if len(found) <= 1:
+        return found[0] if found else None
+    # Several installs: the first that runs, else the first (its own error
+    # then tells the user what is wrong with it). All probes share one budget.
+    end = time.monotonic() + PROBE_BUDGET
+    for exe in found:
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        if works(exe, left):
+            return exe
+    return found[0]
+
+
+def codex_refusals(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> list[str]:
+    """For doctor, when find_codex finds nothing: each Codex file the same
+    search saw and refused, with the reason (the folder or file another
+    account may change, a Store alias it could not follow). Runs nothing and
+    trusts nothing: the rules are find_codex's own."""
+    if ownership_issue():
+        return []
+    env = os.environ if env is None else env
+    explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+    if explicit:
+        p = os.path.expanduser(explicit)
+        if not os.path.isabs(p):
+            return [f"codex_bin / FREEFALL_CODEX_BIN is {explicit!r}, which is not an absolute path"]
+        if not os.path.lexists(p):
+            return [f"codex_bin / FREEFALL_CODEX_BIN names {p}, which does not exist"]
+        why = executable_refusal(p)
+        return [f"{p} is not used: {why}"] if why else []
+    out: list[str] = []
+    seen: set[str] = set()
+    names = _codex_names(env)
+    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+        if folder in seen:
+            continue
+        seen.add(folder)
+        here = [os.path.join(folder, n) for n in names if os.path.lexists(os.path.join(folder, n))]
+        if not here:
+            continue
+        why = _owner_refusal(Path(folder))
+        if why:
+            out.append(f"{here[0]} is not used: {why}")
+            continue
+        for exe in here:
+            why = executable_refusal(exe)
+            if why:
+                out.append(f"{exe} is not used: {why}")
+    return out
+
+
+def _on_path(codex: str, env: dict[str, str]) -> bool:
+    """Whether typing `codex` in a new terminal reaches this file's folder."""
+    folder = os.path.normcase(os.path.normpath(os.path.dirname(codex)))
+    return any(
+        os.path.normcase(os.path.normpath(entry)) == folder for entry in env.get("PATH", "").split(os.pathsep) if entry
+    )
+
+
+def sign_in_hint(codex: str, env: dict[str, str] | None = None) -> str:
+    """How to sign in to the Codex CLI at `codex`. `codex login` only works
+    when its folder is on PATH: npm's %APPDATA%\\npm is put on the PATH of
+    whoever installed Node.js, so another Windows account finds codex.cmd
+    there yet cannot type `codex` (public #3567). Then the full path."""
+    env = os.environ if env is None else env
+    if _on_path(codex, env):
+        return SIGN_IN_HINT
+    folder = os.path.dirname(codex)
+    if _windows():
+        how = f'& "{codex}" login in PowerShell (or "{codex}" login in Command Prompt)'
+    else:
+        how = f"{shlex.quote(codex)} login in Terminal"
+    return f"Run {how} and choose Sign in with ChatGPT: {folder} is not on your PATH, so `codex` alone is not found."
 
 
 # Environment the Codex CLI gets: what it needs to run and reach the network,
@@ -289,6 +705,25 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
+# What a Windows command needs to start (cmd.exe for an npm codex.cmd, the
+# Windows folders, the user's profile folders); still no keys.
+_WIN_ENV_KEEP = {
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "USERNAME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "TEMP",
+    "TMP",
+    "HOMEDRIVE",
+    "HOMEPATH",
+}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -296,13 +731,17 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    keep = _ENV_KEEP | (_WIN_ENV_KEEP if _windows() else set())
+    out = {k: v for k, v in env.items() if (k.upper() if _windows() else k) in keep or k.startswith("LC_")}
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
         *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
+        *_system_path(),
     ]
+    if _windows():
+        # npm's codex.cmd runs node.exe from PATH when it has none beside it.
+        folders.append(os.path.join(env.get("PROGRAMFILES") or r"C:\Program Files", "nodejs"))
     path: list[str] = []
     for f in folders:
         if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):
@@ -311,21 +750,67 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     return out
 
 
+def kill_pid_tree(pid: int, sig: int = 9) -> None:
+    """Stop process `pid` and what it started. POSIX: its process group with
+    `sig` (start it with start_new_session=True, so the group is its own).
+    Windows: taskkill /T, since npm's codex.cmd is a cmd.exe whose node.exe
+    and codex.exe would keep running and keep the pipes open. Never raises."""
+    try:
+        if _windows():
+            root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+            subprocess.run(
+                [os.path.join(root, "System32", "taskkill.exe"), "/F", "/T", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        elif hasattr(os, "killpg"):
+            os.killpg(pid, sig)
+    except Exception:  # noqa: BLE001  (cleanup never raises)
+        pass
+
+
+def kill_tree(p: Any) -> None:
+    """kill_pid_tree for a subprocess.Popen or asyncio process, then the process itself."""
+    kill_pid_tree(p.pid)
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
     """Run a Codex CLI command: trimmed environment, home folder as the working
-    folder (no project config from wherever the brain was started)."""
+    folder (no project config from wherever the brain was started). None when
+    it could not start or ran past `timeout` (then it and its children are stopped)."""
     try:
-        return subprocess.run(
+        p = subprocess.Popen(
             argv,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            # Codex writes UTF-8; the code page (cp936 and others) would raise
+            # in the reader thread on its first non-ASCII byte (public #2334).
+            encoding="utf-8",
+            errors="replace",
             env=child_env(argv[0]),
             cwd=str(Path.home()),
+            start_new_session=not _windows(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_tree(p)
+        try:
+            p.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        return None
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
 def login_status(codex: str, run: Callable[..., Any] = _run) -> str:
@@ -395,7 +880,7 @@ def launch_argv(codex: str, run: Callable[..., Any] = _run) -> list[str]:
         if not _BARE_KEY.match(name):
             raise ProviderError(
                 f"cannot turn off the Codex MCP server {name!r} for Freefall; rename or disable "
-                "it in ~/.codex/config.toml"
+                "it in the Codex config.toml file"
             )
         argv += ["-c", f"mcp_servers.{name}.enabled=false"]
     return argv
@@ -433,7 +918,7 @@ async def verify_no_mcp(client: "CodexClient", disabled: set[str]) -> None:
             if name not in disabled or server.get("tools"):
                 raise ProviderError(
                     f"the Codex MCP server {name!r} is still on, so Freefall will not use this Codex. "
-                    "Disable it in ~/.codex/config.toml"
+                    "Disable it in the Codex config.toml file"
                 )
         cursor = page.get("nextCursor")
         if not cursor:
@@ -459,16 +944,46 @@ class Transport:
         return ""
 
 
-_LIVE_PIDS: set[int] = set()
+# Every app-server started and not closed, by PID. The process objects are
+# kept, not bare PIDs: a PID the system has given to another program since
+# must never be killed at exit.
+_LIVE: dict[int, Any] = {}
+
+
+def _running(proc: Any) -> bool:
+    """Whether our child `proc` still runs. Windows asks through the process
+    handle the Popen keeps open, so its PID cannot have been reused; POSIX
+    asks waitid without reaping (WNOWAIT), which leaves asyncio's own wait
+    alone, and an exited child keeps its PID until it is reaped."""
+    if proc.returncode is not None:
+        return False
+    if _windows() or not hasattr(os, "waitid"):
+        # POSIX without waitid (macOS before Python 3.13): Popen's waitpid,
+        # which reaps a child that has exited, so it is reported gone.
+        transport = getattr(proc, "_transport", None)
+        popen = transport.get_extra_info("subprocess") if transport is not None else None
+        return popen is None or popen.poll() is None
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+    except ChildProcessError:
+        return False  # reaped already: not ours any more
+    except (OSError, AttributeError):
+        return True
+
+
+def _forget_if_gone(transport: Any) -> None:
+    proc = getattr(transport, "proc", None)
+    if proc is not None and not _running(proc):
+        _LIVE.pop(proc.pid, None)
 
 
 @atexit.register
 def _kill_leftovers() -> None:
-    for pid in list(_LIVE_PIDS):
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
+    # Each app-server still running, with what it started (npm's node,
+    # Codex's own binary): it leads its own process group on POSIX.
+    for proc in list(_LIVE.values()):
+        if _running(proc):
+            kill_pid_tree(proc.pid, 15)
 
 
 class ProcessTransport(Transport):
@@ -491,10 +1006,12 @@ class ProcessTransport(Transport):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=32 * 1024 * 1024,
+                # Its own process group, so close() stops what it started too.
+                start_new_session=not _windows(),
             )
         except OSError as exc:
             raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
-        _LIVE_PIDS.add(self.proc.pid)
+        _LIVE[self.proc.pid] = self.proc
         self._err_task = asyncio.create_task(self._drain_stderr())
 
     async def _drain_stderr(self) -> None:
@@ -541,12 +1058,14 @@ class ProcessTransport(Transport):
                 async with asyncio.timeout(2):
                     await p.wait()
             except (TimeoutError, ProcessLookupError, OSError):
+                # The whole tree: with npm's codex.cmd, killing cmd.exe alone
+                # left node and the app-server running.
+                kill_tree(p)
                 try:
-                    p.kill()
                     await p.wait()
                 except ProcessLookupError:
                     pass
-        _LIVE_PIDS.discard(p.pid)
+        _LIVE.pop(p.pid, None)
         if self._err_task:
             self._err_task.cancel()
 
@@ -673,6 +1192,9 @@ async def shared_client(
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
             return client
+        if client is not None:
+            # Replaced without close(): a dead app-server leaves the exit list.
+            _forget_if_gone(client.t)
         if transport_factory is not None:
             transport = transport_factory(argv, cwd)
         else:
@@ -718,8 +1240,14 @@ def split_lines(raw: Any) -> list[str]:
             continue
         for line in item.replace("\r", "\n").split("\n"):
             line = line.strip()
-            if line:
-                out.append(line[:MAX_LINE_CHARS])
+            if not line:
+                continue
+            if len(line) > MAX_LINE_CHARS:
+                # Never run a shortened line: a cut `type` could still parse as
+                # a shorter text. It ends the call, as a rejected line skips the
+                # rest of a reply: the lines after it assumed it ran.
+                return out[:MAX_LINES_PER_CALL]
+            out.append(line)
     return out[:MAX_LINES_PER_CALL]
 
 
@@ -736,6 +1264,11 @@ def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[s
         {"type": "text", "text": text or "Look at the screen and choose the next commands.", "text_elements": []}
     )
     return TOOL_PREAMBLE + system, items
+
+
+def _consume_interrupt_result(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 class ChatGPTProvider:
@@ -824,6 +1357,7 @@ class ChatGPTProvider:
         finished = False
         sent_lines = 0
         text: list[str] = []
+        message = None  # the agentMessage the last chat text belongs to
         # Each tool call runs once: Codex can deliver a call again (the same
         # callId), also after a retry (an `error` with willRetry), which
         # continues the reply rather than writing it again. The lines go out
@@ -896,6 +1430,12 @@ class ChatGPTProvider:
                             f"Codex started a {kind} step, which Freefall does not allow; the step was stopped"
                         )
                 elif method == "item/agentMessage/delta":
+                    # Each message starts on a new line: joined to the one
+                    # before it, its first command would be lost.
+                    item = params.get("itemId")
+                    if text and None not in (item, message) and item != message:
+                        text.append("\n")
+                    message = item
                     text.append(str(params.get("delta") or ""))
                 elif method == "thread/tokenUsage/updated":
                     last = (params.get("tokenUsage") or {}).get("last") or {}
@@ -936,7 +1476,7 @@ class ChatGPTProvider:
                     task = asyncio.ensure_future(
                         client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
                     )
-                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                    task.add_done_callback(_consume_interrupt_result)
                 except RuntimeError:
                     pass  # the event loop is already shutting down
             self.timing.mark_done()

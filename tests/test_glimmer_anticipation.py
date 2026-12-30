@@ -1,4 +1,5 @@
 """Fake transport, real voice scheduler, provider and planner. No GPU or OS input."""
+
 import asyncio
 import itertools
 import unittest
@@ -54,6 +55,7 @@ class FakeTransport:
             async with aclosing(self.stream(provider, payload, timing)) as response:
                 async for part in response:
                     yield part
+
         return stream
 
 
@@ -91,10 +93,13 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(candidate.timing.first_reasoning_at)
             provider.prepared = candidate
             newest_gate.set()
-            result = [p async for p in provider.stream(
-                [Message("system", "fixed"), Message("user", "open Calendar instead")],
-                reasoning_effort="xhigh",
-            )]
+            result = [
+                p
+                async for p in provider.stream(
+                    [Message("system", "fixed"), Message("user", "open Calendar instead")],
+                    reasoning_effort="xhigh",
+                )
+            ]
             self.assertEqual(result, ['done "synthetic task"\n'])
             self.assertEqual(len(transport.requests), 3)  # no fourth request
             self.assertEqual(provider.timing.cached_tokens, 99)
@@ -104,10 +109,12 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
     async def test_final_payload_mismatch_closes_before_new_request(self):
         transport = FakeTransport()
         provider = self.make_provider()
+
         async def build(text):
             return provider, provider.request_payload(
                 [Message("system", "old"), Message("user", text)], (), reasoning_effort="xhigh"
             )
+
         anticipation = VoiceAnticipation(build, lambda *_: None)
         with patch.object(OpenAICompatibleProvider, "stream_payload", transport.fake_method()):
             anticipation.offer("open Notes")
@@ -115,10 +122,13 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
             provider.prepared = await anticipation.take("open Notes")
 
             async def collect():
-                return [p async for p in provider.stream(
-                    [Message("system", "changed"), Message("user", "open Notes")],
-                    reasoning_effort="xhigh",
-                )]
+                return [
+                    p
+                    async for p in provider.stream(
+                        [Message("system", "changed"), Message("user", "open Notes")],
+                        reasoning_effort="xhigh",
+                    )
+                ]
 
             next_call = asyncio.create_task(collect())
             next_gate = await asyncio.wait_for(transport.gates.get(), 1)
@@ -130,8 +140,9 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_session_no_task_or_actions_before_final_and_dry_run_adopts(self):
         transport = FakeTransport()
-        cfg = Config(provider="openai-compatible:muse-glimmer-1.5-30b",
-                     decider="local", stt="open-webui:ebi", app_notes=False)
+        cfg = Config(
+            provider="openai-compatible:muse-glimmer-1.5-30b", decider="local", stt="open-webui:ebi", app_notes=False
+        )
         cfg.base_urls["openai-compatible"] = "http://127.0.0.1:10002/v1"
         session = Session(cfg, task_ids=itertools.count(100).__next__)
         session.ring.push(Frame(b"synthetic-image", 640, 480, session.clock.now()))
@@ -157,8 +168,9 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
             await session.close()
 
     async def test_session_stop_discards_before_any_task(self):
-        cfg = Config(provider="openai-compatible:muse-glimmer-1.5-30b",
-                     decider="local", stt="open-webui:ebi", app_notes=False)
+        cfg = Config(
+            provider="openai-compatible:muse-glimmer-1.5-30b", decider="local", stt="open-webui:ebi", app_notes=False
+        )
         cfg.base_urls["openai-compatible"] = "http://127.0.0.1:10002/v1"
         session = Session(cfg, task_ids=itertools.count(100).__next__)
         transport = FakeTransport()
@@ -182,9 +194,7 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
         provider = self.make_provider()
 
         async def build(text):
-            return provider, provider.request_payload(
-                [Message("user", text)], (), reasoning_effort="xhigh"
-            )
+            return provider, provider.request_payload([Message("user", text)], (), reasoning_effort="xhigh")
 
         anticipation = VoiceAnticipation(build, lambda *_: None)
         with patch.object(OpenAICompatibleProvider, "stream_payload", transport.fake_method()):
@@ -196,8 +206,9 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_changed_frame_replans_before_execution(self):
         transport = FakeTransport()
-        cfg = Config(provider="openai-compatible:muse-glimmer-1.5-30b",
-                     decider="local", stt="open-webui:ebi", app_notes=False)
+        cfg = Config(
+            provider="openai-compatible:muse-glimmer-1.5-30b", decider="local", stt="open-webui:ebi", app_notes=False
+        )
         cfg.base_urls["openai-compatible"] = "http://127.0.0.1:10002/v1"
         session = Session(cfg, task_ids=itertools.count(100).__next__)
         try:
@@ -233,14 +244,12 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
                 closed.set()
 
         async def build(text):
-            return provider, provider.request_payload(
-                [Message("user", text)], (), reasoning_effort="xhigh"
-            )
+            return provider, provider.request_payload([Message("user", text)], (), reasoning_effort="xhigh")
 
         anticipation = VoiceAnticipation(build, lambda *_: None)
-        transport = httpx.MockTransport(lambda request: httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, stream=BlockingSSE()
-        ))
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=BlockingSSE())
+        )
         async with httpx.AsyncClient(transport=transport) as client:
             with patch("freefall.providers._http.client", return_value=client):
                 anticipation.offer("inspect illustration")
@@ -260,6 +269,7 @@ class VoiceAnticipationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("n_predict", payload)
         finally:
             await session.close()
+
 
 if __name__ == "__main__":
     unittest.main()

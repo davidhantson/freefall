@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo, is_password_manager, visible_vaults};
+use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo, is_password_manager, visible_vaults_for};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct X11Window {
@@ -50,25 +50,39 @@ pub fn owned(windows: &[X11Window], probe: &dyn ProcessProbe) -> Vec<Owned> {
 /// (privacy::is_password_manager), by the names their app goes by (`names`:
 /// /proc name, executable, WM_CLASS) and the window title. `windows` is in
 /// stacking order, bottom to top; a window above covers a vault only when
-/// `covers` says it is opaque (privacy::visible_vaults). Frames black the
-/// parts out, in full screen and in Private mode.
-pub fn password_manager_rects(
+/// `covers` says it is opaque (privacy::visible_vaults_for). Frames black the
+/// parts out, in full screen and in Private mode. With `target_pid` (Private
+/// mode), a vault of that process is covered only by its own windows: other
+/// apps' windows are not in the frame.
+pub fn password_manager_rects_for(
     windows: &[X11Window],
+    target_pid: Option<u32>,
     names: &dyn Fn(&X11Window) -> Vec<String>,
     title: &dyn Fn(u32) -> String,
     covers: &dyn Fn(&X11Window) -> bool,
 ) -> Vec<[f64; 4]> {
     let shown = |w: &X11Window| w.viewable && !w.hidden && w.rect[2] > 0 && w.rect[3] > 0;
     let front_to_back: Vec<&X11Window> = windows.iter().rev().collect();
-    visible_vaults(
+    visible_vaults_for(
         &front_to_back,
         |w| {
             let title = title(w.id);
             shown(w) && names(w).iter().any(|n| is_password_manager(n, &title))
         },
         |w| shown(w) && covers(w),
+        |w| target_pid.is_some_and(|pid| w.pid == Some(pid)),
+        target_pid.is_some(),
         |w| w.rect.map(|v| v as f64),
     )
+}
+
+pub fn password_manager_rects(
+    windows: &[X11Window],
+    names: &dyn Fn(&X11Window) -> Vec<String>,
+    title: &dyn Fn(u32) -> String,
+    covers: &dyn Fn(&X11Window) -> bool,
+) -> Vec<[f64; 4]> {
+    password_manager_rects_for(windows, None, names, title, covers)
 }
 
 pub fn infos(owned: &[Owned]) -> Vec<WindowInfo> {
@@ -227,11 +241,15 @@ impl PaintTracker {
         }
     }
 
-    /// MapNotify or UnmapNotify: the pixmap is new or gone.
-    pub fn on_map_change(&mut self, frame: u32) {
-        if let Some(p) = self.frames.get_mut(&frame) {
-            Self::reset(p);
-        }
+    /// MapNotify or UnmapNotify: the pixmap is new or gone. True for a
+    /// tracked frame (the target's): minimized, moved to another desktop or
+    /// back, so the run captures at once (public #3401).
+    pub fn on_map_change(&mut self, frame: u32) -> bool {
+        let Some(p) = self.frames.get_mut(&frame) else {
+            return false;
+        };
+        Self::reset(p);
+        true
     }
 
     /// ConfigureNotify: a new size means a new pixmap; a move does not.
@@ -344,6 +362,61 @@ mod tests {
     }
 
     #[test]
+    fn private_mode_target_vaults_are_not_covered_by_other_apps_windows() {
+        let w = |id: u32, pid: u32, rect: [i32; 4]| X11Window {
+            id,
+            frame: id,
+            pid: Some(pid),
+            rect,
+            offset: [0, 0],
+            viewable: true,
+            hidden: false,
+        };
+        // Bottom to top: 1Password (pid 10) under an opaque FixtureApp
+        // window (pid 11). Scoped to pid 10, the other app covers nothing.
+        let names =
+            |x: &X11Window| -> Vec<String> { vec![if x.pid == Some(10) { "1password" } else { "FixtureApp" }.into()] };
+        let title = |_| String::new();
+        let partial = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [200, 0, 600, 400])];
+        assert_eq!(
+            password_manager_rects_for(&partial, Some(10), &names, &title, &|_| true),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+        let covered = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [0, 0, 400, 300])];
+        assert_eq!(
+            password_manager_rects_for(&covered, Some(10), &names, &title, &|_| true),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+        assert!(password_manager_rects(&covered, &names, &title, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn private_mode_normal_target_still_covers_a_background_vault() {
+        let w = |id: u32, pid: u32, rect: [i32; 4]| X11Window {
+            id,
+            frame: id,
+            pid: Some(pid),
+            rect,
+            offset: [0, 0],
+            viewable: true,
+            hidden: false,
+        };
+        // Bottom to top: 1Password (pid 10), then the FixtureApp target
+        // (pid 11) over its right half. The target is in the frame, so it
+        // still covers the vault; the left half is blacked out.
+        let names =
+            |x: &X11Window| -> Vec<String> { vec![if x.pid == Some(10) { "1password" } else { "FixtureApp" }.into()] };
+        let title = |_| String::new();
+        let partial = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [200, 0, 600, 400])];
+        assert_eq!(
+            password_manager_rects_for(&partial, Some(11), &names, &title, &|_| true),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        let covered = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [-10, -10, 500, 500])];
+        assert!(password_manager_rects_for(&covered, Some(11), &names, &title, &|_| true).is_empty());
+    }
+
+    #[test]
     fn a_window_counts_only_after_damage_covers_it_and_again_after_map_or_resize() {
         let mut t = PaintTracker::default();
         assert!(!t.painted(7), "untracked is never painted");
@@ -362,8 +435,9 @@ mod tests {
         assert!(!t.painted(7), "resized: new pixmap");
         t.on_damage(7, [0, 0, 500, 320]);
         assert!(t.painted(7));
-        t.on_map_change(7);
+        assert!(t.on_map_change(7), "the target's frame: the run captures at once");
         assert!(!t.painted(7), "remapped after a minimize");
+        assert!(!t.on_map_change(8), "another app's window is not watched");
         t.on_damage(7, [0, 0, 500, 320]);
         t.update_client(7, [0, 20, 400, 300]);
         assert!(t.painted(7), "same client area");
@@ -390,7 +464,7 @@ mod tests {
 
     #[test]
     fn no_frame_is_sent_after_a_resize_right_after_tracking() {
-        use freefall_client_core::fakes::{self, FakeCapture};
+        use freefall_client_core::fakes;
         use freefall_client_core::privacy::CaptureScope;
         use freefall_client_core::transport::{Transport, mem_pair};
         use freefall_client_core::{Client, ClientConfig};
@@ -408,12 +482,8 @@ mod tests {
         paint.on_damage(frame, [0, 0, 400, 300]);
         paint.on_configure(frame, 500, 300);
 
-        let (mut backends, _) = fakes::backends(Some(target));
-        let mut capture = FakeCapture::new();
-        capture.owner = Some(target);
-        capture.windows = private_infos(&owned, Some(target), |f| paint.painted(f));
-        let grabs = capture.grabs.clone();
-        backends.capture = Box::new(capture);
+        let (backends, handles) = fakes::backends(Some(target));
+        *handles.windows.borrow_mut() = private_infos(&owned, Some(target), |f| paint.painted(f));
         let (client_end, mut brain) = mem_pair();
         let created = r#"{"type":"session.created","id":"e","session":"s_1","ts":1.0,"data":{"session":"s_1","brain":"freefall/0.2"}}"#;
         brain.send_text(created.into()).unwrap();
@@ -429,7 +499,7 @@ mod tests {
             !c.capture_once().unwrap(),
             "the resized window is not painted: no frame"
         );
-        assert_eq!(*grabs.borrow(), 0, "nothing was grabbed or sent");
+        assert_eq!(*handles.grabs.borrow(), 0, "nothing was grabbed or sent");
 
         // Once the app has drawn the new pixmap, the window shows again.
         paint.on_damage(frame, [0, 0, 500, 300]);

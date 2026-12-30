@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..redact import redact_value
 from ..typed_text import scrub as scrub_typed
+from ..private_dir import make_private_dir
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -53,7 +55,7 @@ class TaskStore:
         in_memory = str(path) == ":memory:"
         if not in_memory:
             # Private like the brain's control socket, which shares this folder.
-            Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            make_private_dir(Path(path).parent)
         self.db = sqlite3.connect(str(path))
         self.db.executescript(SCHEMA)
         self.session = session
@@ -78,22 +80,34 @@ class TaskStore:
 
     def voice_summary(self, title: str, reserved_id: int) -> str:
         """The summary a new active task would see; no pending task is published."""
-        rows = [(t.id, t.title, "queued" if t.status == "active" else t.status)
-                for t in self.list() if t.status != "done"]
+        rows = [
+            (t.id, t.title, "queued" if t.status == "active" else t.status) for t in self.list() if t.status != "done"
+        ]
         rows.append((reserved_id, title, "active"))
         return "\n".join(f"#{i} [{status}] {name}" for i, name, status in sorted(rows))
 
     def add(self, title: str, activate: bool = False, *, reserved_voice_id: int | None = None) -> Task:
+        # The task history outlives the session: no key is stored in it.
+        title = redact_value(title)
         now = time.time()
         # The id first: if asking for it fails, nothing has changed yet, and the
         # active task stays active (public #1178 review: a failed id used to
         # leave the active task queued in an open transaction the next write
         # committed).
-        new_id = reserved_voice_id
-        if new_id is None or self.get(new_id) is not None:
-            new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
+        # Only the Hub can reserve an id. A local prediction is never written
+        # explicitly: let SQLite allocate it even if another writer won the race.
+        new_id = None
+        if self.next_id:
+            new_id = reserved_voice_id if reserved_voice_id is not None else self.next_id()
         status = "queued"
         with self.db:  # one transaction: both changes, or neither
+            if not self.db.in_transaction:
+                # The write lock before the lookup: Python's implicit BEGIN
+                # comes only at the first write, so two adds at once could
+                # both see no active task and both answer "active" while
+                # SQLite kept one queued (public #3657). A second writer
+                # waits here (busy timeout) and then sees the first's task.
+                self.db.execute("BEGIN IMMEDIATE")
             if activate or self.active() is None:
                 self._deactivate()
                 status = "active"
@@ -118,12 +132,15 @@ class TaskStore:
             self._write_history("task_activate", "", task_id)
         return self.get(task_id)
 
-    def done(self, task_id: int) -> Task | None:
+    def done(self, task_id: int, *, reason: str = "") -> Task | None:
+        """With a reason, the task is closed, not finished: a re-run of the
+        same request superseded it (public #3034)."""
         if self.get(task_id) is None:
             return None
         with self.db:
             self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
-            self._write_history("task_done", "", task_id)
+            kind, text = ("task_closed", reason) if reason else ("task_done", "")
+            self._write_history(kind, text, task_id)
         return self.get(task_id)
 
     def get(self, task_id: int) -> Task | None:
@@ -143,6 +160,14 @@ class TaskStore:
             rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id")
         return [self._row(r) for r in rows]
 
+    def unfinished(self, title: str) -> Sequence[Task]:
+        """The active and queued tasks with this title, oldest first.
+        Sequence, not list: in this class body `list` is the method above."""
+        rows = self.db.execute(
+            "SELECT id, title, status FROM tasks WHERE title=? AND status!='done' ORDER BY id", (title,)
+        )
+        return [self._row(r) for r in rows]
+
     def recent(self, limit: int) -> list[Task]:
         """The last tasks, in the same order as list()."""
         rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id DESC LIMIT ?", (limit,))
@@ -153,6 +178,7 @@ class TaskStore:
         return self.db.execute("SELECT id, task_id FROM notes WHERE id > ? ORDER BY id", (note_id,)).fetchall()
 
     def note(self, text: str, task_id: int | None = None) -> None:
+        text = redact_value(text)
         if task_id is None:
             a = self.active()
             task_id = a.id if a else None
@@ -187,6 +213,7 @@ class TaskStore:
             self._write_history(kind, text, task_id)
 
     def _write_history(self, kind: str, text: str, task_id: int | None) -> None:
+        text = redact_value(text)
         self.db.execute(
             "INSERT INTO history (task_id, session, kind, text, created) VALUES (?,?,?,?,?)",
             (task_id, self.session, kind, text, time.time()),
@@ -195,4 +222,3 @@ class TaskStore:
     def summary(self) -> str:
         rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status!='done' ORDER BY id")
         return "\n".join(f"#{task_id} [{status}] {title}" for task_id, title, status in rows) or "none"
-

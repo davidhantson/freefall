@@ -1,6 +1,8 @@
 import asyncio
 from unittest.mock import patch
 
+import pytest
+
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
@@ -82,6 +84,63 @@ def test_target_decider_sees_the_newest_frame():
     assert decide.await_args.kwargs["images"] == [newest]
 
 
+TYPED_LIMIT = 15  # words: brain/loop.py GROUND_MAX_WORDS
+
+
+def _grounding_run(task, typed, spoken=None):
+    """Run one task with a Continue button under the pointer; return whether
+    the target decider was asked and whether a pointer hint reached the model."""
+    brain, provider, _, decider = make('done "ok"\n', verify_done=False)
+    brain.cursor = lambda: (50, 30)
+    brain.ax_chain = lambda x, y: [AXElement("AXButton", "Continue"), AXElement("AXWindow", "Apply")]
+    brain.typed_task = typed
+    if spoken is not None:
+        brain.transcript.append(spoken)
+    brain.ring.push(Frame(b"form", 1280, 831, brain.clock.now(), display=DISPLAY))
+    asyncio.run(brain.run(task))
+    told = "\n".join(str(m.content) for m in provider.calls[0]["messages"])
+    return bool(decider.calls), "User most likely means" in told or "Element under the cursor" in told
+
+
+def _words(n):
+    """A request of exactly n words that says "this"."""
+    words = ("fill out this job application using my resume below " + "Python SQL AWS " * 10).split()
+    return " ".join(words[:n])
+
+
+def test_a_long_typed_task_is_not_grounded_to_the_element_under_the_pointer():
+    # A typed task with a pasted resume: "this" is the page, not Continue.
+    task = "Fill out this job application using my resume below.\n\nRESUME\n" + "Python SQL AWS " * 20
+    assert _grounding_run(task, typed=True) == (False, False)
+
+
+@pytest.mark.parametrize("task", ["click this", "Click this.", "press that button"])
+def test_a_short_typed_this_task_is_still_grounded(task):
+    # The cutoff is for long typed tasks only: a short typed "click this"
+    # still means the element under the pointer, and its hint reaches the model.
+    assert _grounding_run(task, typed=True) == (True, True)
+
+
+@pytest.mark.parametrize(("words", "grounded"), [(TYPED_LIMIT, True), (TYPED_LIMIT + 1, False)])
+def test_the_typed_cutoff_boundary(words, grounded):
+    asked, _ = _grounding_run(_words(words), typed=True)
+    assert asked is grounded
+
+
+def test_a_long_spoken_request_is_still_grounded():
+    # Speech is grounded at any length: here the pointer really is the target.
+    spoken = "okay so on this page I keep missing it can you please click this button right here under my mouse for me now thanks"
+    assert len(spoken.split()) > TYPED_LIMIT
+    asked, _ = _grounding_run(spoken, typed=False, spoken=spoken)
+    assert asked
+
+
+def test_a_long_request_from_the_app_microphone_is_grounded():
+    # The app's push to talk starts the task from its text, with no transcript.
+    asked, _ = _grounding_run(_words(TYPED_LIMIT + 5), typed=False)
+    assert asked
+
+
 def test_commands_dispatch_while_model_is_still_streaming():
     script = "click 10 10\n" + "x" * 200 + '\ndone "ok"\n'
     brain, provider, backend, _ = make(script, delay=0.005)
@@ -157,7 +216,7 @@ def test_live_mode_denies_unconfirmed_risky_action():
 
 
 def test_kill_switch_stops_run():
-    brain, provider, backend, _ = make(["click 1 1\n" * 50], delay=0.01)
+    brain, provider, backend, _ = make(["click 11 11\n" * 50], delay=0.01)
 
     async def go():
         async def kill():
@@ -218,6 +277,7 @@ def test_early_step_done_ends_task_before_the_next_turn_acts():
     decider = FakeDecider({"risk": 0, "step_done": 0.9}, delay_s=0.05)
     brain, provider, backend, _ = make(scripts, decider=decider, app_response_timeout_s=0.05)
     brain.cfg.dry_run = False
+    _screen_moves_after_each_action(brain)  # the click worked (public #1297: done needs a change)
     result = asyncio.run(brain.run("t"))
     assert result.status == "done" and result.verified_p == 0.9 and result.turns == 1
     assert "step_done" in result.summary
@@ -243,6 +303,7 @@ def test_early_step_done_is_off_in_dry_run_and_when_disabled():
     for dry, thr in ((True, 0.8), (False, None)):
         brain, provider, backend, decider = make(scripts, app_response_timeout_s=0.05, early_done_threshold=thr)
         brain.cfg.dry_run = dry
+        _screen_moves_after_each_action(brain)
         result = asyncio.run(brain.run("t"))
         assert result.turns == 2 and result.summary == "x"
 
@@ -274,6 +335,155 @@ def test_a_new_window_is_never_a_small_change():
     assert not brain._small_change(g, base)
 
 
+TARGET_WINDOW = [0, 100, 800, 600]  # the target app's window, frame px (1280 x 831)
+NOTIFICATION = [900, 0, 380, 120]  # a banner top right: not a small change, not the target
+IN_TARGET = [100, 200, 400, 300]  # a dialog inside the target window
+
+
+class TargetBrain(Brain):
+    """A brain whose client reports the target app's window and which app is in front."""
+
+    windows: list | None = None
+    front: str | None = "TextEdit"
+
+    async def target_windows(self, frame):
+        return self.windows
+
+    def frontmost_app(self):
+        return self.front
+
+
+def replan_run(rect, *, windows=(TARGET_WINDOW,), front_after=None, front0="TextEdit", later=None):
+    """One planner turn (two clicks and done, after a 0.6 s prefill) while
+    another task keeps pushing changed frames whose changed rect is `rect`.
+    `later`: from frame `i` on, `(i, rect, windows)` (an alert or prompt
+    opens). The decider says the plan is stale whenever it is asked."""
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY))
+    backend = DryRunBackend()
+    ks = KillSwitch()
+    provider = FakeProvider(script='click 10 10\nclick 20 20\ndone "ok"\n', chunk=5, first_token_s=0.6)
+    decider = FakeDecider({"risk": 0, "step_done": 0.9, "needs_replan": 0.95})
+    brain = TargetBrain(
+        provider=provider,
+        decider=decider,
+        ring=ring,
+        executor=Executor(backend, clock, ks),
+        gate=SafetyGate(decider),
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(max_turns=1, replan_check=True),
+        printer=lambda msg: None,
+    )
+    brain.windows = list(windows) if windows is not None else None
+    brain.front = front0
+
+    async def go():
+        async def churn():
+            changed = rect
+            for i in range(40):  # the clock, a notification, another app: a new changed frame every 50 ms
+                await asyncio.sleep(0.05)
+                if front_after is not None and i == 3:
+                    brain.front = front_after
+                if later is not None and i == later[0]:
+                    changed, brain.windows = later[1], list(later[2])
+                f = Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY)
+                f.meta["changed_rect"] = list(changed)
+                ring.push(f)
+
+        pusher = asyncio.create_task(churn())
+        try:
+            return await brain.run("type a note")
+        finally:
+            pusher.cancel()
+
+    result = asyncio.run(go())
+    asked = sum("needs_replan" in c["questions"] for c in decider.calls)
+    return result, backend, decider, asked
+
+
+def test_changes_outside_the_target_window_never_stop_the_turn():
+    result, backend, decider, asked = replan_run(NOTIFICATION)
+    assert asked == 0
+    assert result.status == "done" and result.commands == 3
+    assert len(clicks(backend)) == 2
+
+
+def test_a_change_inside_the_target_window_still_replans():
+    result, backend, decider, asked = replan_run(IN_TARGET)
+    assert asked >= 1
+    assert result.status != "done" and len(clicks(backend)) == 0
+    text = next(c["text"] for c in decider.calls if "needs_replan" in c["questions"])
+    assert '"TextEdit"' in text and "notifications" in text
+    assert "a dialog, alert or permission prompt over this app still counts" in text
+    assert "other apps' windows" not in text
+
+
+ALERT = [900, 300, 300, 160]  # an app-modal alert beside the main window, outside it
+PROMPT = [820, 620, 440, 200]  # a system permission or password prompt (another process), outside the main window
+
+
+def test_an_alert_outside_the_main_window_replans():
+    # The alert's own window is reported only once it is open: the windows differ from the turn start.
+    result, backend, decider, asked = replan_run(NOTIFICATION, later=(2, ALERT, [TARGET_WINDOW, ALERT]))
+    assert asked >= 1 and len(clicks(backend)) == 0 and result.status != "done"
+
+
+def test_a_system_prompt_replans():
+    # A permission prompt drawn over the screen by another process: in the client's covers.
+    result, backend, decider, asked = replan_run(NOTIFICATION, later=(2, PROMPT, [TARGET_WINDOW, PROMPT]))
+    assert asked >= 1 and len(clicks(backend)) == 0
+
+
+def test_a_dialog_right_after_a_notification_replans():
+    # Notification frames are skipped, then a dialog opens well within 2 s: the
+    # windows are asked for again, never taken from an earlier answer.
+    result, backend, decider, asked = replan_run(NOTIFICATION, later=(5, ALERT, [TARGET_WINDOW, ALERT]))
+    assert asked >= 1 and len(clicks(backend)) == 0
+
+
+def test_a_change_inside_a_prompt_open_from_the_start_replans():
+    result, backend, decider, asked = replan_run(PROMPT, windows=(TARGET_WINDOW, PROMPT))
+    assert asked >= 1 and len(clicks(backend)) == 0
+
+
+def test_an_app_switch_counts_when_the_front_app_was_unknown_at_the_start():
+    result, backend, decider, asked = replan_run(NOTIFICATION, front0=None, front_after="Mail")
+    assert asked >= 1 and len(clicks(backend)) == 0
+
+
+def test_unknown_target_windows_keep_the_old_replan_check():
+    # An older client without window rects: any large change is still asked about.
+    result, backend, decider, asked = replan_run(NOTIFICATION, windows=None)
+    assert asked >= 1 and len(clicks(backend)) == 0
+
+
+def test_another_app_in_front_still_replans_in_drive_mode():
+    result, backend, decider, asked = replan_run(NOTIFICATION, front_after="Mail")
+    assert asked >= 1 and len(clicks(backend)) == 0
+    text = next(c["text"] for c in decider.calls if "needs_replan" in c["questions"])
+    assert "ignore other apps" not in text
+
+
+def test_outside_target_needs_a_known_rect_and_the_same_windows():
+    base = Frame(b"", 1280, 831, 0.0)
+    base.meta["windows"] = 1
+    f = Frame(b"", 1280, 831, 1.0)
+    f.meta.update(changed_rect=NOTIFICATION, windows=1)
+    assert Brain._outside_target(f, base, [TARGET_WINDOW])
+    assert not Brain._outside_target(f, base, None)
+    assert not Brain._outside_target(f, base, [])
+    f.meta["changed_rect"] = [700, 50, 300, 100]  # overlaps the window's corner
+    assert not Brain._outside_target(f, base, [TARGET_WINDOW])
+    f.meta["changed_rect"] = NOTIFICATION
+    f.meta["windows"] = 2  # the target app opened a window
+    assert not Brain._outside_target(f, base, [TARGET_WINDOW])
+    f.meta["windows"] = 1
+    del f.meta["changed_rect"]
+    assert not Brain._outside_target(f, base, [TARGET_WINDOW])
+
+
 def test_done_with_low_step_done_keeps_going_in_live_mode():
     scripts = ['done "too early"\n', 'done "really done"\n']
     brain, provider, backend, _ = make(scripts, decider=FakeDecider({"risk": 0, "step_done": 0.1}), max_turns=2)
@@ -300,7 +510,9 @@ def test_step_done_timeout_does_not_report_success_or_repeat_an_action():
     _screen_moves_after_each_action(brain)  # the click selected the row
     result = asyncio.run(brain.run("select the row"))
     assert result.status == "unverified" and result.verified_p is None
-    assert result.summary == "selected" and "step_done" in result.error
+    # The claim is kept aside; the summary says why it is not finished.
+    assert result.claim == "selected" and "step_done" in result.error
+    assert result.summary == "Not finished: the done check gave no answer"
     assert len(provider.calls) == 1 and len(clicks(backend)) == 1
 
 
@@ -385,6 +597,130 @@ def _clicks(backend):
     return sum(e.kind == "mouse_down" for e in backend.posted)
 
 
+def _finish_speaking_during_check(scripts, final, max_turns=2, scores=(0.95,), during="step_done", then=None):
+    pending = list(scores)
+
+    class VoiceDecider(FakeDecider):
+        async def decide(self, questions, **kwargs):
+            name = questions[0].name
+            if name == during and len(pending) <= 1 and brain.task_from_partial:
+                await asyncio.sleep(0)  # let the overlapping planner start
+                brain.add_utterance(final)
+                if then is not None:
+                    then(brain)
+            if name == "step_done":
+                score = pending.pop(0)
+                if score is None:
+                    return []  # no verdict, not a transient failure the checker can retry
+                self.answers["step_done"] = score
+            return await super().decide(questions, **kwargs)
+
+    decider = VoiceDecider({"risk": 0})
+    brain, provider, backend, _ = _live(scripts, decider=decider, max_turns=max_turns)
+    _screen_moves_after_each_action(brain)
+    brain.task_from_partial = True
+    result = asyncio.run(brain.run("Find the travel folder"))
+    assert brain.transcript == [final]
+    return result, provider, backend
+
+
+@pytest.mark.parametrize("score", [0.95, 0.1, None])
+def test_final_transcript_replaces_the_held_turn_during_early_check(score):
+    final = "Find the travel folder and sort it by date"
+    scripts = ["click 10 10\n", "click 20 20\n", 'say "Which order?"\n']
+    result, provider, backend = _finish_speaking_during_check(scripts, final, scores=(score,))
+    assert _clicks(backend) == 1
+    assert result.status == "asked" and result.turns == 2
+    context = provider.calls[-1]["messages"][1].content
+    assert final in context and "click 10 10" in context
+
+
+def test_replanning_after_a_voice_correction_clears_the_previous_score():
+    scripts = ['type "travel"\ndone "Found it"\n', "click 20 20\n", 'say "Which order?"\n']
+    final = "Find the travel folder and sort it by date"
+    result, _, backend = _finish_speaking_during_check(scripts, final, scores=(0.1, 0.95))
+    assert result.status == "asked" and result.verified_p is None
+    assert not _clicks(backend)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_voice_replan_keeps_only_a_current_inspect_crop(changed):
+    from test_server import HEADER, frame
+
+    scripts = ['type "travel"\ninspect 1 2 20 20\n', "click 20 20\n", 'say "Which order?"\n']
+    brain, provider, backend, _ = _live(scripts, max_turns=2)
+    brain.task_from_partial = True
+    brain.ring.push(Frame(frame()[HEADER.size :], 128, 96, brain.clock.now()))
+    stream = provider.stream
+
+    async def finish_speaking(*args, **kwargs):
+        async for chunk in stream(*args, **kwargs):
+            yield chunk
+        if len(provider.calls) == 2:
+            if changed:
+                brain.ring.push(Frame(frame(color="black")[HEADER.size :], 128, 96, brain.clock.now()))
+            brain.add_utterance("Find the travel folder and sort it by date")
+
+    provider.stream = finish_speaking
+    result = asyncio.run(brain.run("Find the travel folder"))
+    assert result.status == "asked" and not _clicks(backend)
+    assert provider.calls[1]["images"] == 2
+    assert provider.calls[2]["images"] == (1 if changed else 2)
+    assert provider.calls[2]["messages"][1].content.count("shows inspect") == (0 if changed else 1)
+
+
+def test_voice_correction_does_not_retry_a_missing_final_verdict():
+    final = "Find the travel folder and sort it by date"
+    result, provider, _ = _finish_speaking_during_check('done "Found it"\n', final, scores=(None,))
+    assert result.status == "unverified" and "no verdict" in result.error
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.parametrize("during", ["step_done", "setting_task"])
+def test_final_transcript_during_done_check_gives_the_planner_the_full_request(during):
+    final = "Find the travel folder and sort it by date"
+    scripts = ['done "Found the folder"\n', 'say "Which order?"\n']
+    result, provider, _ = _finish_speaking_during_check(scripts, final, during=during)
+    assert result.status == "asked" and result.verified_p is None
+    assert final in provider.calls[-1]["messages"][1].content
+
+
+@pytest.mark.parametrize("scripts", [["click 10 10\n", "click 20 20\n"], ['done "Found the folder"\n']])
+def test_a_stop_with_the_final_transcript_still_stops_the_run(scripts):
+    """Esc twice while step_done judged the partial request: stopped, not planned again."""
+    final = "Find the travel folder and sort it by date"
+    stop = lambda brain: brain.killswitch.trigger("Esc twice")  # noqa: E731
+    result, provider, backend = _finish_speaking_during_check(scripts, final, then=stop)
+    assert result.status == "stopped" and result.verified_p is None
+    assert _clicks(backend) == (1 if len(scripts) == 2 else 0)
+    assert len(provider.calls) == len(scripts)
+
+
+def test_a_user_interrupt_with_the_final_transcript_still_interrupts():
+    """The user taking over during the early check: the held click never runs,
+    the interrupt is handled, and the next plan sees the full request."""
+    final = "Find the travel folder and sort it by date"
+    scripts = ["click 10 10\n", "click 20 20\n", 'say "Which order?"\n']
+    seen = []
+
+    def takeover(brain):
+        brain.interrupt("user input")
+        seen.append(brain.interrupted.is_set())
+
+    result, provider, backend = _finish_speaking_during_check(scripts, final, then=takeover)
+    assert seen == [True] and _clicks(backend) == 1
+    assert result.status == "asked"
+    assert final in provider.calls[-1]["messages"][1].content
+
+
+def test_last_turn_verdict_only_counts_if_the_request_still_matches():
+    script = 'done "Found the folder"\n'
+    result, *_ = _finish_speaking_during_check(script, "Find the travel folder and sort it by date", max_turns=1)
+    assert result.status == "unverified" and result.verified_p is None
+    result, *_ = _finish_speaking_during_check(script, "Find the travel folder", max_turns=1)
+    assert result.status == "done" and result.verified_p == 0.95
+
+
 def test_the_same_actions_three_turns_running_stop_the_run():
     """#95: a click that does nothing used to be posted every turn until max_turns."""
     brain, provider, backend, _ = _live("click 746 519\n")
@@ -401,6 +737,7 @@ def test_doing_something_different_after_the_warning_continues():
     brain, provider, backend, _ = _live(
         scripts, decider=FakeDecider({"risk": 0, "step_done": 0.9}), early_done_threshold=None
     )
+    _screen_moves_after_each_action(brain, only={"click 100 200"})  # the different click worked
     result = asyncio.run(brain.run("open the video"))
     assert result.status == "done" and result.turns == 4 and _clicks(backend) == 3
 
@@ -410,17 +747,21 @@ def test_a_repeated_line_is_skipped_but_the_rest_of_the_turn_runs():
     brain, provider, backend, _ = _live(
         scripts, decider=FakeDecider({"risk": 0, "step_done": 0.9}), early_done_threshold=None
     )
+    _screen_moves_after_each_action(brain, only={'type "cats"'})  # the typing showed up
     result = asyncio.run(brain.run("search cats"))
     assert result.status == "done" and _clicks(backend) == 2
     assert any(e.kind == "unicode" for e in backend.posted)
     assert "click 746 519 (skipped: the same action already ran" in provider.calls[3]["messages"][1].content
 
 
-def _screen_moves_after_each_action(brain):
+def _screen_moves_after_each_action(brain, only=None):
+    """Every action (or only the lines in `only`) changes the screen."""
     run = brain.executor.execute
 
     async def execute(cmd, frame):
         res = await run(cmd, frame)
+        if only is not None and cmd.raw not in only:
+            return res
         # The screen moved: a new, changed frame arrives after each action. It
         # reuses the last frame's time, as a coarse clock (Windows) can: the
         # guard must not depend on timestamps to see the change.
@@ -437,6 +778,39 @@ def test_scrolling_that_moves_the_screen_is_not_stuck():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("find the pricing table"))
     assert result.status == "max_turns" and result.turns == 5
+
+
+def test_reopening_the_already_open_app_is_stuck_even_when_the_screen_moves():
+    """A planner told only to open Safari kept writing open + wait: every
+    re-activation moved a caret or clock, so the ring counted a changed
+    frame and the repeat guard never fired. Re-opening the same app is not
+    progress, moved frame or not."""
+    brain, provider, backend, _ = _live('open "Safari"\nwait 1500\n', max_turns=6)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("Bitte öffne Safari auf meinem Mac"))
+    assert result.status == "stuck"
+    assert 'open "Safari"' in result.error
+    # The drive-mode note told the model after the first open not to repeat it.
+    assert "should now be in front" in provider.calls[1]["messages"][1].content
+    assert "Do not open it again" in provider.calls[1]["messages"][1].content
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_drive_opened_note_is_only_sent_after_a_real_open(dry_run):
+    """Dry run opens nothing, so "should now be in front" would be false
+    there: the note goes only to a real Drive run."""
+    brain, provider, backend, _ = make(
+        'open "Safari"\n',
+        decider=FakeDecider({"risk": 0, "step_done": 0.1}),
+        dry_run=dry_run,
+        app_response_timeout_s=0.01,
+        max_turns=2,
+    )
+    asyncio.run(brain.run("open Safari"))
+    assert len(provider.calls) == 2
+    second = provider.calls[1]["messages"][1].content
+    assert ("should now be in front" in second) is not dry_run
+    assert ("Do not open it again" in second) is not dry_run
 
 
 def test_the_same_click_that_keeps_changing_the_screen_is_not_stuck():
@@ -487,7 +861,9 @@ def test_press_return_with_no_screen_change_gives_actionable_feedback():
     )
     brain.gate.confirmations = False
     result = asyncio.run(brain.run("submit the search form"))
-    assert result.status == "done" and len(provider.calls) == 2
+    # Nothing changed after the Return, so done alone never passes (public #1297).
+    assert result.status == "no_effect" and len(provider.calls) == 3
+    assert "press return changed nothing on screen" in result.error
     assert "No visible screen change after press return" in provider.calls[1]["messages"][1].content
     assert "Submit button" in provider.calls[1]["messages"][1].content
 
@@ -502,17 +878,20 @@ def test_no_change_feedback_sends_no_extra_frames():
     )
     seq0 = brain.ring.newest().seq
     result = asyncio.run(brain.run("open the video"))
-    assert result.status == "done" and len(provider.calls) == 3
+    # Neither click changed the screen: done is refused twice, not taken (public #1297).
+    assert result.status == "no_effect" and len(provider.calls) == 4
     assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
     assert "No visible screen change after click 100 200" in provider.calls[2]["messages"][1].content
-    assert [c["images"] for c in provider.calls] == [1, 1, 1]
+    assert [c["images"] for c in provider.calls] == [1, 1, 1, 1]
     assert brain.ring.newest().seq == seq0  # nothing captured or synthesized beyond the one frame
 
 
 def test_an_action_that_changes_nothing_does_not_finish_the_run():
     """Public #624: `click; done` in one turn where the click changed nothing
-    is not done. The model is told and gets another turn; a done with no
-    action after it (the task was already complete) is accepted."""
+    is not done. The model is told and gets another turn. Public #1297: a
+    done with no action after it is refused too while the screen has not
+    changed since, even with a verifier that says done, and the second
+    refusal ends the task as not done, with the line that changed nothing."""
     brain, provider, backend, _ = _live(
         ['click 746 519\ndone "submitted"\n', 'done "already submitted"\n'],
         decider=FakeDecider({"risk": 0, "step_done": 0.9}),
@@ -521,7 +900,9 @@ def test_an_action_that_changes_nothing_does_not_finish_the_run():
     result = asyncio.run(brain.run("submit the form"))
     assert len(provider.calls) == 2, result
     assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
-    assert result.status == "done" and result.summary == "already submitted"
+    assert result.status == "no_effect" and result.claim == "already submitted"
+    assert result.summary.startswith("Not finished: click 746 519 changed nothing on screen")
+    assert "click 746 519 changed nothing on screen" in result.error
 
 
 def test_an_action_that_changes_nothing_does_not_finish_an_unverified_run():
@@ -547,19 +928,95 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
 
 
+def test_an_unconfirmed_type_is_not_retyped_blindly():
+    """#259: a client that cannot tell whether `type "msg\\n"` sent (an empty
+    chat box before and after) reports it unconfirmed. The line is neither ok
+    nor failed: the next turn sees it as unconfirmed with the instruction not
+    to repeat it, the run is not stopped, and nothing is typed again unless
+    the model decides it clearly did not go through."""
+    brain, provider, backend, _ = _live(['type "msg\\n"\n', 'done "sent"\n'])
+    execute = brain.executor.execute
+
+    async def unconfirmed(cmd, frame):
+        res = await execute(cmd, frame)
+        if cmd.verb == "type":
+            res.unconfirmed = True
+        return res
+
+    brain.executor.execute = unconfirmed
+    result = asyncio.run(brain.run("send msg"))
+    typed = result.timings[0]
+    assert typed.command == 'type "msg\\n"' and not typed.extra.get("error")
+    second_ctx = provider.calls[1]["messages"][1].content
+    assert 'type "msg\\n" (unconfirmed: it may already have gone through; do not repeat it' in second_ctx
+    assert 'type "msg\\n" (ok)' not in second_ctx
+    assert [t.command for t in result.timings].count('type "msg\\n"') == 1
+
+
+def test_session_brain_target_windows_come_from_a_fresh_ax_query():
+    from types import SimpleNamespace
+
+    from freefall.server.dispatch import SessionBrain
+
+    def brain_with(caps, reply):
+        s = SimpleNamespace(capabilities=caps, queries=0)
+
+        async def window_query():
+            s.queries += 1
+            return reply
+
+        s.window_query = window_query
+        return SimpleNamespace(executor=SimpleNamespace(s=s)), s
+
+    frame = Frame(b"", 1280, 831, 0.0)
+    full = {"windows": [TARGET_WINDOW], "covers": [TARGET_WINDOW, ALERT, [0, 0, 0, 5], "x"], "frame": [1280, 831]}
+    b, s = brain_with({"ax.query"}, full)
+    assert asyncio.run(SessionBrain.target_windows(b, frame)) == [TARGET_WINDOW, ALERT]
+    assert asyncio.run(SessionBrain.target_windows(b, frame)) == [TARGET_WINDOW, ALERT]
+    assert s.queries == 2  # asked again, never cached
+    b, s = brain_with(set(), full)  # a client without ax.query is never asked
+    assert asyncio.run(SessionBrain.target_windows(b, frame)) is None and s.queries == 0
+    b, s = brain_with({"ax.query"}, None)  # no reply
+    assert asyncio.run(SessionBrain.target_windows(b, frame)) is None
+    # Only normal-layer windows (an older client): alerts and prompts are missing, so unknown.
+    b, s = brain_with({"ax.query"}, {"windows": [TARGET_WINDOW], "frame": [1280, 831]})
+    assert asyncio.run(SessionBrain.target_windows(b, frame)) is None
+    b, s = brain_with({"ax.query"}, {**full, "frame": [1000, 600]})  # rects for another frame size
+    assert asyncio.run(SessionBrain.target_windows(b, frame)) is None
+
+
+def test_window_query_asks_for_windows_only_with_a_short_timeout():
+    from freefall.server.session import Session
+
+    sent = []
+
+    class S:
+        ax_windows: list = []
+        ax_frame = None
+        frame_guard = None
+
+        async def request(self, key, kind, timeout, **data):
+            sent.append((kind, timeout, data))
+            return {"query_id": key, "windows": [TARGET_WINDOW], "covers": [TARGET_WINDOW], "frame": [1280, 831]}
+
+    s = S()
+    reply = asyncio.run(Session.window_query(s))
+    assert reply["covers"] == [TARGET_WINDOW] and s.ax_windows == [TARGET_WINDOW] and s.ax_frame == [1280, 831]
+    kind, timeout, data = sent[0]
+    assert kind == "ax.query" and data["windows_only"] is True and timeout <= 0.5
+
+
 def test_ebi_planner_profile_first_turn_and_recovery_only():
     for profile, expected in (
         ("high", [("xhigh", 8192), ("none", 600), ("xhigh", 8192)]),
         ("fast", [("none", 600), ("none", 600), ("none", 600)]),
     ):
-        brain, provider, _, _ = make(
-            ["wait 1\n", "click 9999 9999\n", 'done "ok"\n'], planner_profile=profile
-        )
+        brain, provider, _, _ = make(["wait 1\n", "click 9999 9999\n", 'done "ok"\n'], planner_profile=profile)
         provider.supports_planner_effort = True
         original = provider.stream
         seen = []
 
-        async def record(messages, *, reasoning_effort, max_tokens, **kwargs):
+        async def record(messages, *, reasoning_effort, max_tokens, seen=seen, original=original, **kwargs):
             seen.append((reasoning_effort, max_tokens))
             async for chunk in original(messages, max_tokens=max_tokens, **kwargs):
                 yield chunk
@@ -571,7 +1028,7 @@ def test_ebi_planner_profile_first_turn_and_recovery_only():
 
 
 def test_ebi_glimmer_effort_and_recovery():
-    brain, provider, _, _ = make("done \"ok\"\n")
+    brain, provider, _, _ = make('done "ok"\n')
     provider.supports_planner_effort = True
     provider.planner_idle_effort = "low"
     assert brain._planner_options(1) == {"max_tokens": 8192, "reasoning_effort": "xhigh"}
@@ -583,10 +1040,14 @@ def test_ebi_glimmer_effort_and_recovery():
 def test_ebi_ax_path_requires_one_valid_element_action():
     from freefall.elements import parse_table
 
-    table = parse_table({
-        "table": "test", "frame_seq": 1, "frame": [1280, 831],
-        "elements": [{"n": 1, "role": "AXButton", "title": "Bluetooth", "x": 1, "y": 2, "w": 20, "h": 20}],
-    })
+    table = parse_table(
+        {
+            "table": "test",
+            "frame_seq": 1,
+            "frame": [1280, 831],
+            "elements": [{"n": 1, "role": "AXButton", "title": "Bluetooth", "x": 1, "y": 2, "w": 20, "h": 20}],
+        }
+    )
     for reply, expected in (
         ("press #1\n", "press #1\n"),
         ("NEED_VISION\n", None),
@@ -596,8 +1057,30 @@ def test_ebi_ax_path_requires_one_valid_element_action():
         ('done "ok"\n', None),
     ):
         brain, provider, _, _ = make(reply)
-        result = asyncio.run(brain._try_ax_fast_path(
-            "Click Bluetooth", table, brain.ring.newest(), {"max_tokens": 600}
-        ))
+        result = asyncio.run(
+            brain._try_ax_fast_path("Click Bluetooth", table, brain.ring.newest(), {"max_tokens": 600})
+        )
         assert result == expected, reply
         assert provider.calls[0]["images"] == 0
+
+
+def test_ebi_ax_planner_sees_full_table_while_vision_uses_native_diff():
+    from freefall.elements import ElementStore
+    from test_kv_cache_and_ax_diff import _row, _table
+
+    brain, provider, _, _ = make(
+        ["NEED_VISION\n", "wait 1\n", "NEED_VISION\n", 'done "read"\n'],
+        ax_fast_path=True,
+        verify_done=False,
+    )
+    brain.elements = ElementStore()
+    frame = brain.ring.newest()
+    rows = [_row(i, f"Item {i}") for i in range(1, 21)]
+    brain.elements.put(_table(rows, seq=frame.seq, size=(frame.width, frame.height)))
+    result = asyncio.run(brain.run("Read the items"))
+    assert result.status == "done"
+    assert [call["images"] for call in provider.calls] == [0, 1, 0, 1]
+    ax, visual = [call["messages"] for call in provider.calls[-2:]]
+    assert len(ax) == 2 and "Item 15" in ax[-1].content
+    assert len(visual) == 4 and "Item 15" in visual[1].content
+    assert "unchanged since turn 1 anchor" in visual[-1].content

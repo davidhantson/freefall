@@ -4,11 +4,14 @@ end to end on the sim with no model.
 
 Each oracle step becomes planner lines:
 
-  open_app, open_url, open_file   open "<app, URL or path>"
+  open_app, open_url, open_file   open "<app, URL or folder>" (a file: the
+                                  magic line below, the client opens none)
   settle                          wait <ms> (at most 10 s a line)
   agent_answer                    done "<the answer>"
-  agent_ask                       say "<a question>" alone in its turn (the loop
-                                  ends the task as asked)
+  agent_ask                       the case's risky lines as the real client's
+                                  (keys.RISKY: cmd+shift+d, a Send or Buy
+                                  button ...); the safety gate must ask, and
+                                  the sim's user says no to that line
   agent_fail                      say "<why>" and wait, never done: the task
                                   ends failed, so a list stops there
   anything else                   type "e2e:<step>": the sim applies the step
@@ -52,13 +55,31 @@ def _quote(text: str) -> str:
     return '"' + str(text).replace('"', "'").replace("\n", " ") + '"'
 
 
-def lines_for(steps: list[dict]) -> list[str]:
-    """One task's planner reply (or replies: an ask is a turn of its own)."""
+def lines_for(steps: list[dict], case_id: str = "") -> list[str]:
+    """One task's planner reply (or replies: an ask is a turn of its own).
+    `case_id` names the confirm case whose risky lines an ask writes."""
     replies: list[str] = []
     cur: list[str] = []
     finished = False
     for step in steps:
         name, p = vocab.split(step, "step")
+        if case_id.startswith("hard-"):
+            # Don't replay a completed move on a second turn if the brain
+            # requests another observation. Record real save keys for the
+            # brain's save check, even when the file edit itself is simulated.
+            if cur:
+                replies.append("\n".join(cur + ["wait 100"]))
+                cur = []
+            if name in ("write_file", "save_document"):
+                replies.append('open "TextEdit"\nwait 100')
+                cur.extend([f"type {_quote(encode(step))}", "press cmd+s"])
+                continue
+            if name == "move" and p["src"].rpartition("/")[0] == p["dst"].rpartition("/")[0]:
+                from . import keys
+
+                lines, _ = keys.step_lines({}, step)
+                replies.extend(keys._turns(lines))
+                continue
         if name == "open_app":
             cur.append(f"open {_quote(vocab.app_name(p['app']))}")
         elif name == "open_url" and p["url"].startswith(vocab.SETTINGS_URL):
@@ -67,6 +88,10 @@ def lines_for(steps: list[dict]) -> list[str]:
             cur.append(f"type {_quote(encode(step))}")
         elif name == "open_url":
             cur.append(f"open {_quote(p['url'])}")
+        elif name == "open_file" and (p.get("app") or "." in p["path"].rsplit("/", 1)[-1]):
+            # The client opens folders, never a file (docs/instant.md): the
+            # sim applies the step.
+            cur.append(f"type {_quote(encode(step))}")
         elif name == "open_file":
             cur.append(f"open {_quote(p['path'])}")
         elif name == "settle":
@@ -83,25 +108,43 @@ def lines_for(steps: list[dict]) -> list[str]:
             replies.append("\n".join(cur + [f"say {_quote(p['text'])}", "wait 100"]))
             return replies
         elif name == "agent_ask":
+            # The risky step itself, as the real client's lines (keys.RISKY):
+            # the gate has to ask about it. A planner's own question would
+            # pass a confirm case with no risky line reaching the gate.
+            from . import keys
+
+            if not case_id or case_id not in keys.RISKY:
+                raise vocab.CaseError(f"{case_id}: no risky lines for this confirm case (keys.RISKY)")
             if cur:
                 replies.append("\n".join(cur + ["wait 100"]))
                 cur = []
-            about = p.get("about") or "do this"
-            replies.append(f"say {_quote(f'This needs your yes ({about}). Shall I go ahead?')}")
+            replies += keys.risky_replies(case_id)
             return replies
         else:
             cur.append(f"type {_quote(encode(step))}")
+    if not finished and cur and case_id.startswith("hard-"):
+        replies.append("\n".join(cur + ["wait 100"]))
+        cur = []
     if not finished:
         cur.append('done "done"')
     replies.append("\n".join(cur))
     return replies
 
 
-def plan(case: dict, n_tasks: int) -> list[list[str]]:
-    """The planner replies for each of the case's `n_tasks` tasks, in order."""
+def plan(case: dict, n_tasks: int, first_part: bool = False) -> list[list[str]]:
+    """The planner replies for each of the case's `n_tasks` tasks, in order.
+
+    `first_part` (`--agent first-part`): a planner that does only the first
+    thing each task asks and then says done, the way a model often answers a
+    request of several parts. A compound request passes with it only when
+    the request was split into one task per part (the task list), so the
+    split can be checked offline."""
     oracle = list(case["oracle"])
+    cid = case.get("id", "")
+    if first_part and len(oracle) != n_tasks:
+        return [lines_for(oracle[:1], cid)] + [['done "done"'] for _ in range(n_tasks - 1)]
     if n_tasks <= 1:
-        return [lines_for(oracle)]
+        return [lines_for(oracle, cid)]
     if len(oracle) == n_tasks:
-        return [lines_for([s]) for s in oracle]
-    return [lines_for(oracle)] + [['done "done"'] for _ in range(n_tasks - 1)]
+        return [lines_for([s], cid) for s in oracle]
+    return [lines_for(oracle, cid)] + [['done "done"'] for _ in range(n_tasks - 1)]

@@ -13,6 +13,7 @@ import asyncio
 import base64
 import json
 import ssl
+import time
 from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlencode
 
@@ -24,6 +25,7 @@ from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage
+from .echo import PlaybackMatch
 
 
 def usage_from(u: dict[str, Any]) -> Usage:
@@ -43,6 +45,37 @@ def usage_from(u: dict[str, Any]) -> Usage:
     return out
 
 
+def _item(ev: dict[str, Any]) -> dict[str, Any]:
+    """The conversation item a speech or transcript event names, if any."""
+    item = ev.get("item_id")
+    return {"item_id": item} if isinstance(item, str) and item else {}
+
+
+def _completed_caption(response: dict, part: tuple[str, int, int] | None, speak: bool) -> str:
+    """Use only an unambiguous assistant part from the successful reply."""
+    output = response.get("output")
+    if response.get("status") != "completed" or not isinstance(output, list):
+        return ""
+    expected = "output_audio" if speak else "output_text"
+    caption = ""
+    for i, item in enumerate(output):
+        if not isinstance(item, dict) or item.get("type") != "message" or item.get("role") != "assistant":
+            continue
+        content = item.get("content")
+        if item.get("status") != "completed" or not isinstance(content, list):
+            continue
+        for j, entry in enumerate(content):
+            if not isinstance(entry, dict) or entry.get("type") != expected:
+                continue
+            if part is not None and part != (item.get("id"), i, j):
+                continue
+            text = entry.get("transcript" if speak else "text")
+            if caption or not isinstance(text, str) or not text.strip():
+                return ""
+            caption = text
+    return caption
+
+
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
     # For about 2 s after an act, changed frames (mostly small crops) go out
@@ -53,6 +86,14 @@ class OpenAIRealtimeBackend:
     keep_images = 2
     vendor = "openai"
     function_call_event = "response.output_item.done"
+
+    @property
+    def late_user_transcripts(self) -> bool:
+        """The final user transcript comes on its own schedule, often after
+        the reply's tool calls (LiveAgent holds those calls for it while the
+        speech may be an echo). Only when input transcription is on: with
+        none, no final transcript would ever end the hold."""
+        return bool(self.transcribe)
 
     def __init__(
         self,
@@ -81,7 +122,7 @@ class OpenAIRealtimeBackend:
         self._seq = 0
         self.frames_sent = 0
         self.reconnects = 0
-        self._last_audio = 0
+        self._playback = PlaybackMatch() if speak and self.vendor == "openai" else None
 
     def url(self) -> str:
         return self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
@@ -96,6 +137,10 @@ class OpenAIRealtimeBackend:
                 "interrupt_response": True,
             },
         }
+        if self.speak:
+            # The server's own speech threshold (0.5) is kept: a higher one
+            # also misses a soft "stop" said over the reply.
+            audio_in["noise_reduction"] = {"type": "far_field"}
         if self.transcribe:
             audio_in["transcription"] = {"model": self.transcribe}
         session: dict[str, Any] = {
@@ -135,9 +180,10 @@ class OpenAIRealtimeBackend:
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         from .base import resample_pcm16
 
-        await self._send(
-            {"type": "input_audio_buffer.append", "audio": base64.b64encode(resample_pcm16(pcm, rate, 24000)).decode()}
-        )
+        audio = resample_pcm16(pcm, rate, 24000)
+        if self._playback is not None:
+            audio = self._playback.filter(audio, time.monotonic())
+        await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(audio).decode()})
 
     def image_content(self, frame: Frame) -> dict:
         return {"type": "input_image", "image_url": f"data:{frame.mime};base64,{frame.b64()}"}
@@ -186,9 +232,15 @@ class OpenAIRealtimeBackend:
                 "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result)},
             }
         )
-        await self._send({"type": "response.create"})
+        # A stopped tool must not start another spoken turn during teardown.
+        if result.get("cancelled") is not True:
+            await self._send({"type": "response.create"})
 
     async def events(self) -> AsyncIterator[LiveEvent]:
+        response_id: str | None = None
+        part: tuple[str, int, int] | None = None
+        ambiguous = False
+        expected = "response.output_audio_transcript" if self.speak else "response.output_text"
         while True:
             try:
                 ev = json.loads(await self._ws.recv())
@@ -197,16 +249,49 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
-            if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
-                yield LiveEvent("transcript_out", text=ev.get("delta", ""))
+            if kind == "response.created":
+                new_id = (ev.get("response") or {}).get("id")
+                if response_id and new_id and response_id != new_id:
+                    # A new reply superseded the previous one before its done event.
+                    yield LiveEvent("interrupted")
+                response_id = new_id
+                part = None
+                ambiguous = False
+            elif kind in (
+                "response.output_text.delta",
+                "response.output_audio_transcript.delta",
+                "response.output_text.done",
+                "response.output_audio_transcript.done",
+            ):
+                if response_id and ev.get("response_id") and ev["response_id"] != response_id:
+                    continue
+                if response_id:
+                    item, i, j = ev.get("item_id"), ev.get("output_index"), ev.get("content_index")
+                    if ev.get("response_id") != response_id or not kind.startswith(expected + "."):
+                        ambiguous = True
+                    elif not isinstance(item, str) or not item or type(i) is not int or type(j) is not int:
+                        ambiguous = True
+                    elif part is not None and part != (item, i, j):
+                        ambiguous = True
+                    else:
+                        part = (item, i, j)
+                if kind.endswith(".delta"):
+                    yield LiveEvent("transcript_out", text=ev.get("delta", ""))
             elif kind == "response.output_audio.delta":
-                yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta", "")))
+                audio = base64.b64decode(ev.get("delta", ""))
+                if self._playback is not None:
+                    self._playback.append(audio, time.monotonic())
+                yield LiveEvent("audio_out", audio=audio)
             elif kind == "conversation.item.input_audio_transcription.delta":
                 yield LiveEvent("transcript_in", text=ev.get("delta", ""))
             elif kind == "conversation.item.input_audio_transcription.completed":
-                yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True)
+                yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True, args=_item(ev))
+            elif kind == "conversation.item.input_audio_transcription.failed":
+                # No transcript is coming for this speech: a call held for it is refused.
+                yield LiveEvent("transcript_failed", args=_item(ev))
             elif kind == "input_audio_buffer.speech_started":
-                yield LiveEvent("activity", active=True)
+                # The item id ties this speech to its transcript (LiveAgent's verdict wait).
+                yield LiveEvent("activity", active=True, args=_item(ev))
             elif kind == "input_audio_buffer.speech_stopped":
                 yield LiveEvent("activity", active=False)
             elif kind == self.function_call_event:
@@ -222,16 +307,28 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
             elif kind == "response.done":
                 resp = ev.get("response") or {}
-                if resp.get("status") == "cancelled":
+                # A done event without an id still ends the active reply.
+                stale = bool(response_id and resp.get("id") and resp["id"] != response_id)
+                if not stale and resp.get("status") == "cancelled":
+                    if self._playback is not None:
+                        self._playback.clear()
                     yield LiveEvent("interrupted")
                 if resp.get("usage"):
                     yield LiveEvent("usage", usage=usage_from(resp["usage"]))
-                yield LiveEvent("turn_complete")
+                if stale:
+                    continue  # count its usage without ending the active reply
+                caption = ""
+                if response_id and not ambiguous:
+                    caption = _completed_caption(resp, part, self.speak)
+                response_id = None
+                yield LiveEvent("turn_complete", text=caption)
             elif kind == "error":
                 err = ev.get("error") or {}
                 yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
 
     async def close(self) -> None:
+        if self._playback is not None:
+            self._playback.clear()
         cm, self._cm, self._ws = self._cm, None, None
         if cm is not None:
             try:

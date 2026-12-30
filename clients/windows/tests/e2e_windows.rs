@@ -660,6 +660,8 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
     const EM_LIMITTEXT: u32 = 0x00C5;
     /// The test window drops its thread's keyboard focus (`clear_focus`).
     const WM_CLEAR_FOCUS: u32 = 0x8001; // WM_APP + 1
+    /// How many WM_CLEAR_FOCUS the test window has handled.
+    static FOCUS_CLEARED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
@@ -668,6 +670,7 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
                 unsafe {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(None);
                 }
+                FOCUS_CLEARED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -714,7 +717,9 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
                 WINDOW_EX_STYLE(0),
                 class,
                 w!("Freefall Background Type Test"),
-                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                // Not WS_VISIBLE: CreateWindowExW would show it activated, and
+                // the frame would hold the thread's focus and take the keys.
+                WS_POPUP | WS_BORDER,
                 160,
                 160,
                 420,
@@ -801,10 +806,47 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
     };
     let mut b = win::backends(Some(target), true).unwrap();
 
-    // Even when `main` is not foreground (SW_SHOWNOACTIVATE), typing finds the
-    // single visible writable RichEdit child (skipping hidden, password and
-    // read-only fields), delivers "Hello" without stealing foreground focus,
-    // and verifies arrival.
+    let thread_focus = || {
+        use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain queries on our own test window's thread.
+        unsafe {
+            let thread = GetWindowThreadProcessId(main, None);
+            let _ = GetGUIThreadInfo(thread, &mut gui);
+        }
+        gui.hwndFocus.0 as isize | gui.hwndCaret.0 as isize
+    };
+    // A posted button-down makes a classic Edit take its thread's focus, and
+    // keys then follow that focus as on main. To test what happens when the
+    // app reports no focus (the reported bug), the UI thread drops its focus
+    // after the click's messages (posted after them, so handled after them).
+    // Waits until the window handled it, so the click's own messages (posted
+    // before it) have run too.
+    let clear_focus = || {
+        let seen = FOCUS_CLEARED.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: posts to our own test window.
+        unsafe {
+            let _ = PostMessageW(Some(main), WM_CLEAR_FOCUS, WPARAM(0), LPARAM(0));
+        }
+        let start = std::time::Instant::now();
+        while FOCUS_CLEARED.load(std::sync::atomic::Ordering::SeqCst) == seen || thread_focus() != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the test window kept its focus"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // `main` is shown without being activated, and its thread holds no
+    // keyboard focus: the reported bug's state (an app in the background,
+    // Windows reports no focus). Typing finds the single visible writable
+    // RichEdit child (skipping hidden, password and read-only fields),
+    // delivers "Hello" without stealing foreground focus, and verifies arrival.
+    clear_focus();
     b.input
         .post(
             &[PlannedEvent::Unicode { text: "Hello".into() }],
@@ -846,43 +888,42 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
             PlannedEvent::MouseUp { button: Button::Left },
         ]
     };
-    let thread_focus = || {
+    // What the key target sees, for a failure message.
+    let state = |h: HWND| {
         use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+        let (x, y) = center(h);
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: plain queries on our own test window's thread.
-        unsafe {
-            let thread = GetWindowThreadProcessId(main, None);
-            let _ = GetGUIThreadInfo(thread, &mut gui);
-        }
-        gui.hwndFocus.0 as isize | gui.hwndCaret.0 as isize
-    };
-    // A posted button-down makes a classic Edit take its thread's focus, and
-    // keys then follow that focus as on main. To test what happens when the
-    // app reports no focus (the reported bug), the UI thread drops its focus
-    // after the click's messages (posted after them, so handled after them).
-    let clear_focus = || {
-        // SAFETY: posts to our own test window.
-        unsafe {
-            let _ = PostMessageW(Some(main), WM_CLEAR_FOCUS, WPARAM(0), LPARAM(0));
-        }
-        let start = std::time::Instant::now();
-        while thread_focus() != 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the test window kept its focus"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // SAFETY: plain queries on our own test windows.
+        let at = unsafe {
+            let _ = GetGUIThreadInfo(GetWindowThreadProcessId(main, None), &mut gui);
+            windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT {
+                x: x as i32,
+                y: y as i32,
+            })
+        };
+        format!(
+            "field {:?} main {:?} rich {:?}; at its center {:?}; focus {:?} caret {:?} active {:?}; fg {:?}",
+            h.0,
+            main.0,
+            rich_rw.0,
+            at.0,
+            gui.hwndFocus.0,
+            gui.hwndCaret.0,
+            gui.hwndActive.0,
+            unsafe { GetForegroundWindow() }.0,
+        )
     };
 
     // Clicking the second writable field routes typing there, leaving rich_rw untouched.
+    let before_click = state(edit_extra);
     b.input
         .post(&click(edit_extra), Mode::Background, Some(target))
         .unwrap();
     clear_focus();
+    let after_click = state(edit_extra);
     b.input
         .post(
             &[PlannedEvent::Unicode { text: "xy".into() }],
@@ -890,7 +931,22 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
             Some(target),
         )
         .unwrap();
-    assert_eq!(text_of(edit_extra), "xy");
+    let typed = text_of(edit_extra);
+    if typed != "xy" {
+        // Does a classic Edit take WM_CHAR without focus at all?
+        // SAFETY: posts to our own test control.
+        unsafe {
+            let _ = PostMessageW(Some(edit_extra), 0x0102, WPARAM('q' as usize), LPARAM(1));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        panic!(
+            "edit_extra {:?} rich {:?}; before click: {before_click}; after click: {after_click}; \
+             a direct WM_CHAR q gives {:?}",
+            typed,
+            text_of(rich_rw),
+            text_of(edit_extra),
+        );
+    }
     assert_eq!(text_of(rich_rw), "Hello");
     assert_eq!(text_of(edit_ro), "fixed");
 
@@ -974,4 +1030,367 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
         .unwrap_err();
     assert!(err.starts_with("type_not_delivered: "), "{err}");
     assert!(!err.contains("456"), "error must not leak typed text: {err}");
+}
+
+/// Public #3454: when a background document control (`RICHEDIT50W`) drops
+/// posted `WM_CHAR` messages, background typing falls back to a non-activating
+/// `EM_REPLACESEL` on that same control without changing the foreground window,
+/// and still refuses read-only and password controls fail-closed.
+#[test]
+fn background_typing_falls_back_to_em_replacesel_without_activating() {
+    if !enabled() {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use freefall_client_core::backend::TypedCheck;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_MULTILINE, ES_PASSWORD,
+        GWL_STYLE, GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SendMessageW, SetWindowLongPtrW, ShowWindow,
+        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY, WNDCLASSW, WNDPROC, WS_BORDER,
+        WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    const EM_SETREADONLY: u32 = 0x00CF;
+    const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+
+    static mut ORIG_RICH_PROC: WNDPROC = None;
+    static DROPPED_CHARS: AtomicUsize = AtomicUsize::new(0);
+    static FLIP_READONLY: AtomicBool = AtomicBool::new(false);
+    static FLIP_PASSWORD: AtomicBool = AtomicBool::new(false);
+
+    extern "system" fn drop_char_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_CHAR {
+            DROPPED_CHARS.fetch_add(1, Ordering::SeqCst);
+            if FLIP_READONLY.load(Ordering::SeqCst) {
+                // SAFETY: toggles read-only on our own test RichEdit control.
+                unsafe {
+                    let _ = SendMessageW(hwnd, EM_SETREADONLY, Some(WPARAM(1)), Some(LPARAM(0)));
+                }
+            }
+            if FLIP_PASSWORD.load(Ordering::SeqCst) {
+                // SAFETY: toggles password style on our own test RichEdit control.
+                unsafe {
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style | ES_PASSWORD as isize);
+                    let _ = SendMessageW(hwnd, EM_SETPASSWORDCHAR, Some(WPARAM('*' as usize)), Some(LPARAM(0)));
+                }
+            }
+            return LRESULT(0);
+        }
+        // SAFETY: delegates all other messages to the original RichEdit window procedure.
+        unsafe { CallWindowProcW(ORIG_RICH_PROC, hwnd, msg, wparam, lparam) }
+    }
+
+    extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_CLOSE => {
+                // SAFETY: closes our own test host window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: stops our test UI thread's message loop.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // SAFETY: default handling for all other messages.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn text_of(h: HWND) -> String {
+        let mut buf = [0u16; 512];
+        // SAFETY: plain window text read on our test control.
+        let n = unsafe { GetWindowTextW(h, &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    // Keep an external window in front so this process's host stays in background.
+    let _fg_fixture = fixture();
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: plain read of the current foreground window.
+    let prev_fg = unsafe { GetForegroundWindow() }.0 as isize;
+
+    let (tx, rx) = channel();
+    let ui = std::thread::spawn(move || {
+        // SAFETY: self-contained Win32 test window shown without stealing foreground focus.
+        unsafe {
+            let _ = LoadLibraryW(w!("Msftedit.dll"));
+            let inst = GetModuleHandleW(None).unwrap();
+            let class = w!("FreefallBgReplaceSelTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(host_proc),
+                hInstance: inst.into(),
+                lpszClassName: class,
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let main = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("Freefall Background ReplaceSel Test"),
+                WS_POPUP | WS_BORDER,
+                600,
+                160,
+                420,
+                160,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .unwrap();
+            let rich = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("RICHEDIT50W"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_MULTILINE as u32),
+                12,
+                12,
+                380,
+                60,
+                Some(main),
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .unwrap();
+            let prev = SetWindowLongPtrW(rich, GWLP_WNDPROC, drop_char_proc as *const () as isize);
+            ORIG_RICH_PROC = std::mem::transmute::<isize, WNDPROC>(prev);
+            let _ = ShowWindow(main, SW_SHOWNOACTIVATE);
+            tx.send((main.0 as isize, rich.0 as isize)).unwrap();
+            let mut msg = MSG::default();
+            while freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
+                == freefall_windows::hooks::Pumped::Message
+            {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+    let (main_raw, rich_raw) = rx.recv_timeout(Duration::from_secs(5)).expect("bg replacesel window");
+    let (main, rich) = (HWND(main_raw as *mut _), HWND(rich_raw as *mut _));
+
+    struct Cleanup(HWND, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            // SAFETY: closes our own test window.
+            unsafe {
+                let _ = PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _cleanup = Cleanup(main, Some(ui));
+
+    win::init().unwrap();
+    let me = std::process::id();
+    let target = TargetBinding {
+        pid: me,
+        start_time: win::probe::start_time(me).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+
+    // Posted WM_CHAR drops; fallback EM_REPLACESEL writes without changing foreground.
+    DROPPED_CHARS.store(0, Ordering::SeqCst);
+    FLIP_READONLY.store(false, Ordering::SeqCst);
+    FLIP_PASSWORD.store(false, Ordering::SeqCst);
+    let via = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode {
+                text: "hello fallback".into(),
+            }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    assert_eq!(via, "pid-events");
+    assert_eq!(b.input.take_typed_check(), Some(TypedCheck::Verified));
+    assert!(DROPPED_CHARS.load(Ordering::SeqCst) >= 14);
+    assert_eq!(text_of(rich), "hello fallback");
+    assert_eq!(unsafe { GetForegroundWindow() }.0 as isize, prev_fg);
+
+    // Turning read-only before fallback refuses EM_REPLACESEL (which would otherwise bypass ES_READONLY).
+    FLIP_READONLY.store(true, Ordering::SeqCst);
+    let ro_err = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode { text: "blocked".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap_err();
+    FLIP_READONLY.store(false, Ordering::SeqCst);
+    assert!(ro_err.starts_with("type_not_delivered: "), "{ro_err}");
+    assert_eq!(text_of(rich), "hello fallback");
+    assert_eq!(unsafe { GetForegroundWindow() }.0 as isize, prev_fg);
+    // SAFETY: restores writable state on our own test control.
+    unsafe {
+        let _ = SendMessageW(rich, EM_SETREADONLY, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+
+    // Turning into a password field during typing never falls back to EM_REPLACESEL.
+    FLIP_PASSWORD.store(true, Ordering::SeqCst);
+    let _ = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode { text: "secret".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    FLIP_PASSWORD.store(false, Ordering::SeqCst);
+    assert_eq!(
+        b.input.take_typed_check(),
+        Some(TypedCheck::Unverified(
+            freefall_windows::background::unverified::READ_FAILED
+        ))
+    );
+    assert_eq!(text_of(rich), "hello fallback");
+    assert_eq!(unsafe { GetForegroundWindow() }.0 as isize, prev_fg);
+}
+
+#[test]
+fn rows_scrolled_out_of_view_are_not_read() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, LB_ADDSTRING, LB_GETTOPINDEX, LB_SETTOPINDEX, MSG,
+        SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    };
+    use windows::core::{HSTRING, PCWSTR, w};
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    // A window of this process: an "Above" button, a short list whose rows
+    // scrolled out above it sit over that button, a long list (more rows
+    // than the read's node budget), and an "After" button after both. Both
+    // lists are scrolled to their end. On a UI thread of their own.
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        // SAFETY: plain Win32 windows of this thread, and its message loop.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Freefall offscreen e2e"),
+                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                140,
+                140,
+                640,
+                420,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("window");
+            let child = |class: PCWSTR, text: PCWSTR, x, y, style: WINDOW_STYLE| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    text,
+                    WS_CHILD | WS_VISIBLE | style,
+                    x,
+                    y,
+                    200,
+                    if style.contains(WS_VSCROLL) { 120 } else { 32 },
+                    Some(window),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("child")
+            };
+            child(w!("BUTTON"), w!("Above"), 20, 20, WINDOW_STYLE(0));
+            let short = child(w!("LISTBOX"), w!("Short"), 20, 160, WS_VSCROLL | WS_BORDER);
+            let long = child(w!("LISTBOX"), w!("Long"), 260, 160, WS_VSCROLL | WS_BORDER);
+            child(w!("BUTTON"), w!("After"), 20, 330, WINDOW_STYLE(0));
+            // Unsorted (no LBS_SORT): row i is "{name} {i}". Returns the top row once scrolled to the end.
+            let fill = |list, name: &str, rows: usize| {
+                for i in 0..rows {
+                    let text = HSTRING::from(format!("{name} {i}"));
+                    SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
+                }
+                SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(rows - 1)), None);
+                SendMessageW(list, LB_GETTOPINDEX, None, None).0 as usize
+            };
+            let tops = (fill(short, "Short", 40), fill(long, "Long", 4000));
+            tx.send(tops).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+    let (short_top, long_top) = rx.recv_timeout(Duration::from_secs(30)).expect("the window is up");
+    let pid = std::process::id();
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "e2e_windows".into(),
+    };
+    // Nodes in view only: the rows scrolled out stay in the tree, marked
+    // offscreen, for the gate's names, and do not count against the bound
+    // for what is in view.
+    fn count(n: &AxNode) -> usize {
+        usize::from(!n.offscreen) + n.children.iter().map(count).sum::<usize>()
+    }
+    // Read as the client does each frame, until "After" is listed.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (table, nodes) = loop {
+        let bounds = b.capture.display_bounds(1).unwrap();
+        if let Ok(plan) = privacy::plan_capture(&scope, bounds, &b.capture.windows()) {
+            let frame = [plan.region[2].round() as u32, plan.region[3].round() as u32];
+            let tree = b.ax.tree(target, plan.region, frame).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, frame);
+            let after = table.iter().any(|e| e.title.as_deref() == Some("After"));
+            if after || Instant::now() > deadline {
+                break (table, tree.iter().map(count).sum::<usize>());
+            }
+        }
+        assert!(Instant::now() < deadline, "no window of this process to read");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let titles: Vec<_> = table.iter().filter_map(|e| e.title.as_deref()).collect();
+    // Evidence for the log: how much was read, and what is listed.
+    eprintln!("offscreen e2e: tops Short {short_top} Long {long_top}; {nodes} nodes in view; table {titles:?}");
+    assert!(
+        short_top > 0 && long_top > 3000,
+        "both lists scrolled: {short_top} {long_top}"
+    );
+    let row = |name: &str, t: &str| t.strip_prefix(name).and_then(|i| i.trim().parse::<usize>().ok());
+    for title in ["Above", "After", "Short 39", "Long 3999"] {
+        assert!(titles.contains(&title), "{title} is on screen and listed: {titles:?}");
+    }
+    let hidden: Vec<_> = titles
+        .iter()
+        .filter(|t| row("Short", t).is_some_and(|i| i < short_top) || row("Long", t).is_some_and(|i| i < long_top))
+        .collect();
+    assert!(
+        hidden.is_empty(),
+        "rows scrolled out above their list are not listed: {hidden:?}"
+    );
+    assert!(
+        nodes < 3000,
+        "the scrolled-out rows used none of the read: {nodes} nodes in view"
+    );
 }

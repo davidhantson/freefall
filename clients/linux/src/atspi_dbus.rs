@@ -17,6 +17,7 @@ use crate::atspi::{NodeInfo, ObjRef, Source, press_action_index};
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const APPLICATION: &str = "org.a11y.atspi.Application";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE: &str = "org.a11y.atspi.EditableText";
@@ -28,6 +29,31 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
+}
+
+/// The length AT-SPI's EditableText.InsertText counts for `text`. The spec
+/// says UTF-8 bytes and GTK follows that. Qt's bridge passes the length to
+/// QString instead, so it counts UTF-16 code units and a byte length can
+/// read past the end of the string (inserting NULs or crashing the app).
+fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, String>) -> Result<i32, String> {
+    // Only ASCII has the same UTF-8 and UTF-16 length. Otherwise a failed
+    // lookup must stop the insert before we risk sending Qt a byte count.
+    let count = if text.is_ascii() {
+        text.len()
+    } else {
+        const UNKNOWN: &str = "bad_command: unknown toolkit for non-ASCII text";
+        let name = toolkit_name().map_err(|err| format!("{UNKNOWN} ({err})"))?;
+        let name = name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("unknown") {
+            return Err(UNKNOWN.into());
+        }
+        if name.eq_ignore_ascii_case("qt") {
+            text.encode_utf16().count()
+        } else {
+            text.len()
+        }
+    };
+    i32::try_from(count).map_err(|_| "bad_command: text too long".into())
 }
 
 pub struct DbusSource {
@@ -167,17 +193,20 @@ impl Source for DbusSource {
     }
 
     fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
-        let actions: Vec<(String, String, String)> = self.call(&o.bus, &o.path, ACTION, "GetActions", &())?;
-        if actions.is_empty() {
+        // The count and one name at a time, never GetActions: Ubuntu 22.04's
+        // at-spi2-atk aborts the application on it (press_action_index).
+        let count: i32 = self.prop(&o.bus, &o.path, ACTION, "NActions")?;
+        if count <= 0 {
             return Err("bad_command: the element has no action".into());
         }
-        // GetActions lists the names in the desktop's language; GetName(i)
-        // is the untranslated one that `preferred` holds (#1142).
-        let localized: Vec<String> = actions.iter().map(|a| a.0.clone()).collect();
+        // GetName(i) is the untranslated name `preferred` holds (#1142);
+        // GetLocalizedName(i), in the desktop's language, only when it fails.
         let untranslated = |i: i32| -> Option<String> { self.call(&o.bus, &o.path, ACTION, "GetName", &(i,)).ok() };
+        let localized =
+            |i: i32| -> Option<String> { self.call(&o.bus, &o.path, ACTION, "GetLocalizedName", &(i,)).ok() };
         // Only a known press-like action: the first action of an unknown
         // element could do anything (delete, expand, open a menu).
-        let index = press_action_index(actions.len(), &localized, untranslated, preferred)
+        let index = press_action_index(count as usize, untranslated, localized, preferred)
             .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
         let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
         if ok {
@@ -203,12 +232,46 @@ impl Source for DbusSource {
         } else {
             self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
         };
-        let length = text.chars().count() as i32;
+        let length = insert_length(text, || self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
         let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
         if ok {
             Ok(())
         } else {
             Err("bad_command: the field refused the text".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_length_uses_bytes_except_for_qt_utf16_units() {
+        let length = |name: &str, text| insert_length(text, || Ok(name.to_owned()));
+        // GTK and toolkits following the AT-SPI spec count UTF-8 bytes.
+        assert_eq!(length("gtk", "Ada"), Ok(3));
+        assert_eq!(length("gtk", "café"), Ok(5));
+        assert_eq!(length("gtk", " 李明🙂"), Ok(11));
+        // Qt's bridge counts UTF-16 code units (QString length).
+        assert_eq!(length("Qt", "Ada"), Ok(3));
+        assert_eq!(length("Qt", "café"), Ok(4));
+        assert_eq!(length("Qt", " 李明🙂"), Ok(5));
+        assert_eq!(length(" qt ", "🙂"), Ok(2));
+    }
+
+    #[test]
+    fn unknown_toolkit_only_allows_unambiguous_lengths() {
+        assert_eq!(insert_length("Ada", || panic!("ASCII queried ToolkitName")), Ok(3));
+        for text in ["café", " 李明🙂"] {
+            let failed = || Err("at-spi: no ToolkitName".to_owned());
+            assert_eq!(
+                insert_length(text, failed),
+                Err("bad_command: unknown toolkit for non-ASCII text (at-spi: no ToolkitName)".into())
+            );
+            for name in ["", " ", "unknown", "Unknown"] {
+                assert!(insert_length(text, || Ok(name.to_owned())).is_err());
+            }
         }
     }
 }

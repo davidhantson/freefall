@@ -3,12 +3,13 @@
 The real model contracts are tested by the installation warmup on the owner
 Mac; these tests exercise turn retention and action timing without weights.
 """
+
 import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from freefall.audio.turn_detection import SmartTurnVAD, RATE, FRAME_BYTES
+from freefall.audio.turn_detection import SmartTurnVAD, FRAME_BYTES
 from freefall.audio.local_conversation import LocalConversation
 
 VOICE = b"\x00\x40" * (FRAME_BYTES // 2)
@@ -84,18 +85,28 @@ class VoiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         class STT:
             async def transcribe(self, pcm, rate):
                 return "Open Gmail in Edge"
+
         tasks = []
+
         async def partial(text):
             pass
+
         async def completed(pcm):
             tasks.append(pcm)
+
         async def error(message):
             self.fail(message)
+
         detector = SmartTurnVAD(SileroFake(), SmartFake(False, True))
         with patch("freefall.audio.turn_detection.load_detector", return_value=detector):
-            voice = LocalConversation(STT(), SimpleNamespace(local_voice_turn_model_dir="test",
-                partial_every_s=0.32, local_voice_stream_url=""), partial, completed, error)
-        for chunk, frames in [(VOICE,20),(SILENCE,35),(VOICE,20)]:
+            voice = LocalConversation(
+                STT(),
+                SimpleNamespace(local_voice_turn_model_dir="test", partial_every_s=0.32, local_voice_stream_url=""),
+                partial,
+                completed,
+                error,
+            )
+        for chunk, frames in [(VOICE, 20), (SILENCE, 35), (VOICE, 20)]:
             for _ in range(frames):
                 voice.feed(chunk)
                 await asyncio.sleep(0)
@@ -104,8 +115,8 @@ class VoiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             voice.feed(SILENCE)
             await asyncio.sleep(0)
         await voice.final
-        self.assertEqual(len(tasks),1)
-        self.assertIn(VOICE*20+SILENCE*35+VOICE*20, tasks[0])
+        self.assertEqual(len(tasks), 1)
+        self.assertIn(VOICE * 20 + SILENCE * 35 + VOICE * 20, tasks[0])
         await voice.close()
 
 

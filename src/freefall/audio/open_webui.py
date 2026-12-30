@@ -24,8 +24,11 @@ class OpenWebUISpeech:
     def __init__(self, cfg, model):
         base = cfg.base_url("open-webui")
         parts = urlsplit(base)
-        if not parts.hostname or parts.query or parts.fragment or (
-            parts.scheme != "https" and not _is_loopback(parts.hostname)
+        if (
+            not parts.hostname
+            or parts.query
+            or parts.fragment
+            or (parts.scheme != "https" and not _is_loopback(parts.hostname))
         ):
             raise ValueError("Set the HTTPS Open WebUI address in Ebi settings")
         self.url = base.replace("http", "ws", 1) + "/api/v1/audio/realtime/transcribe"
@@ -141,7 +144,7 @@ class PushToTalk:
 
         end = len(audio) // 6 * 6
         if end > self.sent:
-            self.queue.put_nowait(pcm16_16k(audio[self.sent:end]))
+            self.queue.put_nowait(pcm16_16k(audio[self.sent : end]))
             self.sent = end
 
     async def take(self):

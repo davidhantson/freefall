@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -36,11 +36,14 @@ type Options<'a> = HashMap<&'a str, Value<'a>>;
 pub struct Portal {
     conn: Connection,
     tokens: u32,
+    /// While a start's picker steps run: when the user's time is up
+    /// (`portal::PICKER_TIMEOUT`, one wait for all of them).
+    picker_until: Option<Instant>,
 }
 
 /// A portal method call itself (not the user's answer) must not hang.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a Response may take: the user may be looking at a picker.
+/// How long any other Response may take (the GlobalShortcuts dialog).
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Portal {
@@ -50,7 +53,28 @@ impl Portal {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
-        Ok(Portal { conn, tokens: 0 })
+        Ok(Portal {
+            conn,
+            tokens: 0,
+            picker_until: None,
+        })
+    }
+
+    /// Drive mode needs RemoteDesktop; say so before any picker opens when
+    /// the portal has none (xdg-desktop-portal-hyprland). Other errors are
+    /// left to the calls that follow.
+    fn require_remote_desktop(&self) -> Result<(), String> {
+        let asked = self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(RD, "version"),
+        );
+        match asked {
+            Err(err) if portal::no_such_interface(&err.to_string()) => Err(portal::no_remote_desktop()),
+            _ => Ok(()),
+        }
     }
 
     fn token(&mut self) -> String {
@@ -99,16 +123,13 @@ impl Portal {
         self.conn
             .call_method(Some(DESTINATION), OBJECT, Some(iface), method, body)
             .map_err(e)?;
-        let msg = match answered.recv_timeout(RESPONSE_TIMEOUT) {
-            Ok(Some(msg)) => msg,
-            Ok(None) => return Err("the portal went away".into()),
-            Err(_) => {
-                return Err(format!(
-                    "the portal did not answer {method} within {} s",
-                    RESPONSE_TIMEOUT.as_secs()
-                ));
-            }
-        };
+        let wait = portal::response_wait(self.picker_until, Instant::now(), RESPONSE_TIMEOUT);
+        let msg = portal::wait_response(&answered, wait, method, self.picker_until.is_some()).inspect_err(|_| {
+            // Take the dialog away: the run is ending without an answer. No
+            // reply is awaited: a portal busy with its picker may answer
+            // nothing until the picker closes.
+            close_request(&self.conn, proxy.path());
+        })?;
         let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(e)?;
         portal::response(code)?;
         Ok(results)
@@ -140,9 +161,18 @@ impl Portal {
     /// saved restore token for this kind of session still works (public
     /// #2608, `restore`).
     pub fn start(mut self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+        if remote {
+            self.require_remote_desktop()?;
+        }
         let key = restore::Key::new(remote, private);
         let store = restore::store_for(&key);
         let (session, restored) = restore::start_with(store.as_ref(), &key, |token| {
+            // The portal may show its picker (always without a saved choice,
+            // and when the desktop refuses one): say so before waiting on it.
+            println!(
+                "{}",
+                portal::picker_line(private, remote, token.is_some(), portal::PICKER_TIMEOUT)
+            );
             self.start_once(private.is_some(), remote, token)
         })?;
         // A remembered window skips the picker: say which, and how to pick again.
@@ -163,7 +193,9 @@ impl Portal {
         restore_token: Option<&str>,
     ) -> Result<(PortalSession, Option<String>), String> {
         let session = self.create_session(if remote { RD } else { SC })?;
+        self.picker_until = Some(Instant::now() + portal::PICKER_TIMEOUT);
         let started = self.select_and_start(&session, private, remote, restore_token);
+        self.picker_until = None;
         if started.is_err() {
             // A session left open would keep its grant (and an indicator).
             close_session(&self.conn, &session);
@@ -208,13 +240,15 @@ impl Portal {
             o
         };
         let token = self.token();
-        if self
-            .request(SC, "SelectSources", &token, &(&handle, sources(&token, true)))
-            .is_err()
-        {
-            // Some backends do not offer an embedded cursor: ask without it.
-            let token = self.token();
-            self.request(SC, "SelectSources", &token, &(&handle, sources(&token, false)))?;
+        match self.request(SC, "SelectSources", &token, &(&handle, sources(&token, true))) {
+            Ok(_) => {}
+            // Some backends do not offer an embedded cursor: ask without it,
+            // but never reopen a picker the user cancelled or left unanswered.
+            Err(err) if portal::retry_without_cursor(&err) => {
+                let token = self.token();
+                self.request(SC, "SelectSources", &token, &(&handle, sources(&token, false)))?;
+            }
+            Err(err) => return Err(err),
         }
         let token = self.token();
         let mut o = Options::new();
@@ -258,6 +292,18 @@ fn add_restore(o: &mut Options<'_>, remote: bool, step: restore::Step, token: Op
             restore::Opt::Str(s) => Value::from(s),
         };
         o.insert(k, v);
+    }
+}
+
+/// Request.Close on `path`, sent without waiting for a reply.
+fn close_request(conn: &Connection, path: &ObjectPath<'_>) {
+    let msg = zbus::message::Message::method_call(path.clone(), "Close")
+        .and_then(|b| b.destination(DESTINATION))
+        .and_then(|b| b.interface("org.freedesktop.portal.Request"))
+        .and_then(|b| b.with_flags(zbus::message::Flags::NoReplyExpected))
+        .and_then(|b| b.build(&()));
+    if let Ok(msg) = msg {
+        let _ = conn.send(&msg);
     }
 }
 

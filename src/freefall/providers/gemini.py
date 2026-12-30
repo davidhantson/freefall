@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import re
+from io import BytesIO
 from typing import Any, AsyncIterator, Mapping, Sequence
 
+from .planner_tools import commands, has_planner_tools
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
@@ -17,22 +20,52 @@ ERROR_TEXT_LIMIT = 400
 _GENERIC_INVALID_ARGUMENT = "request contains an invalid argument"
 
 
+def _model_version(model: str) -> tuple[int, int]:
+    """(major, minor) of a Gemini model ID. Gemini 4 models may be named
+    without a number (`gemini-helium`): an ID with no digit at all after
+    `gemini-` is read as the current generation, 4. An ID that has digits but
+    no `gemini-N` version (`gemini-robotics-er-2-preview`) and a non-Gemini ID
+    read as 2, as before."""
+    low = model.lower()
+    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+    if m:
+        return int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 0
+    name = low.rpartition("gemini-")[2] if "gemini-" in low else ""
+    if name and not any(ch.isdigit() for ch in name):
+        return 4, 0
+    return 2, 0
+
+
+def supports_temperature(model: str) -> bool:
+    """False for models that deprecate `temperature`: Gemini 3.5 Flash and
+    Flash-Lite, 3.6, 3.7 and 3.8 Flash, and every Gemini 4 model. They ignore
+    it today (HTTP 200) and Google says later models may reject it with HTTP
+    400. Google lists only Flash and Flash-Lite at 3.5 and later 3.x versions,
+    so Gemini 3.x Pro models keep it, as do 3.1, 3.0 and 2.x."""
+    major, minor = _model_version(model)
+    if major >= 4:
+        return False
+    if major == 3 and minor >= 5:
+        return "flash" not in model.lower()
+    return True
+
+
 def default_thinking(model: str) -> dict | None:
     """Lowest-latency thinking setting for a control loop.
 
     Gemini 2.x Flash takes `thinkingBudget: 0`; Gemini 3.x Flash (except 3.8)
-    uses `thinkingLevel: minimal`; Gemini 4 models and `gemini-3.8-flash`
-    reject `minimal` and support `low` as their lowest level. Gemini 2/3 Pro
-    models keep defaults.
+    uses `thinkingLevel: minimal`; Gemini 4 models (including IDs named
+    without a number, such as `gemini-helium`) and `gemini-3.8-flash` reject
+    `minimal` and support `low` as their lowest level. Gemini 2/3 Pro models
+    keep defaults.
     """
-    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model)
-    major = int(m.group(1)) if m else 2
-    minor = int(m.group(2)) if m and m.group(2) is not None else 0
+    low = model.lower()
+    major, minor = _model_version(model)
     if major >= 4:
-        if any(tag in model for tag in ("live", "image", "tts", "embedding", "decision")):
+        if any(tag in low for tag in ("live", "image", "tts", "embedding", "decision")):
             return None
         return {"thinkingLevel": "low"}
-    if "flash" not in model:
+    if "flash" not in low:
         return None
     if major < 3:
         return {"thinkingBudget": 0}
@@ -85,7 +118,66 @@ def output_budget(max_tokens: int, thinking: dict | None) -> int:
     return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
 
 
-def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
+# Gemini 3.5 and 3.6 models quantize frames with aspect ratios in ~1.536..1.575
+# (all notched MacBooks at max_edge=1280: 1280x827..1280x832) into a 41x26 patch
+# grid instead of 41x27, shifting norm1000 Y coordinates upward by ~26/27 (-3.7%).
+# Nudging height into the center of the 41x27 bucket (~1.524, e.g. 1280x832 ->
+# 1280x840, +0.96%) leaves 0-1000 coordinates invariant and removes the shift.
+_PATCH_CLIFF_MIN_RATIO = 1.535
+_PATCH_CLIFF_MAX_RATIO = 1.575
+_PATCH_CLIFF_MIN_WIDTH = 640
+_SAFE_ASPECT_RATIO = 1280 / 840
+
+
+def _has_patch_cliff(model: str) -> bool:
+    name = model.strip().lower().rsplit("/", 1)[-1]
+    return name == "gemini-flash-lite-latest" or (
+        name.startswith("gemini-") and _model_version(name) in ((3, 5), (3, 6))
+    )
+
+
+def gemini_frame_image(frame: Frame, model: str = "") -> tuple[str, str]:
+    """(mime type, base64 data) of a frame for a Gemini request, nudging
+    affected 3.5/3.6 frames out of the 41x26 patch-grid cliff while keeping
+    0-1000 coordinates unchanged. A nudged frame is always re-encoded as JPEG,
+    so its mime type is image/jpeg whatever the frame carried."""
+    unchanged = (frame.mime, frame.b64())
+    if not model or not _has_patch_cliff(model):
+        return unchanged
+    w, h = frame.width, frame.height
+    if w < _PATCH_CLIFF_MIN_WIDTH or h <= 0:
+        return unchanged
+    ratio = w / h
+    if not (_PATCH_CLIFF_MIN_RATIO <= ratio <= _PATCH_CLIFF_MAX_RATIO):
+        return unchanged
+    target_h = max(int(w / 1.530) + 1, round(w / _SAFE_ASPECT_RATIO / 8) * 8)
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(frame.jpeg)) as src:
+            if src.size != (w, h):
+                return unchanged
+            im = src if src.mode in ("RGB", "L") else src.convert("RGB")
+            buf = BytesIO()
+            im.resize((w, target_h), Image.Resampling.BILINEAR).save(buf, "JPEG", quality=80)
+            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return unchanged
+
+
+def _inline_image(frame: Frame, model: str) -> dict[str, dict[str, str]]:
+    mime, data = gemini_frame_image(frame, model)
+    return {"inline_data": {"mime_type": mime, "data": data}}
+
+
+def build_payload(
+    messages: list[Message],
+    images: Sequence[Frame],
+    max_tokens: int,
+    thinking: dict | None,
+    *,
+    model: str = "",
+) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
     for m in messages:
@@ -96,9 +188,12 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
     if images:
         if not contents or contents[-1]["role"] != "user":
             contents.append({"role": "user", "parts": []})
-        parts = [{"inline_data": {"mime_type": f.mime, "data": f.b64()}} for f in images]
+        parts = [_inline_image(f, model) for f in images]
         contents[-1]["parts"] = parts + contents[-1]["parts"]
-    gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking), "temperature": 0.2}
+    gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking)}
+    # No model given (older callers): keep the old payload.
+    if not model or supports_temperature(model):
+        gen["temperature"] = 0.2
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
     payload: dict = {"contents": contents, "generationConfig": gen}
@@ -117,6 +212,7 @@ def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
 
 
 class GeminiProvider:
+    planner_tools = True
     supports_images = True
     supports_audio_in = True  # via inline audio parts; the MVP streams text only
     # Gemini writes points on a 0-1000 grid whatever the prompt asks; the brain
@@ -145,10 +241,24 @@ class GeminiProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
-        payload = build_payload(messages, images, max_tokens, self.thinking)
+        payload = build_payload(messages, images, max_tokens, self.thinking, model=self.model)
+        planner = has_planner_tools(tools)
+        if tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {"name": t.name, "description": t.description, "parametersJsonSchema": t.parameters}
+                        for t in tools
+                    ]
+                }
+            ]
+        if planner:
+            payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
         retried = False
         while True:
             yielded = False
+            calls = []
+            finished = False
             try:
                 async for ev in sse_json(
                     url,
@@ -162,6 +272,13 @@ class GeminiProvider:
                         raise ProviderError(f"Gemini error: {stream_error_text(ev['error'])}")
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
+                            if planner:
+                                if "functionCall" in part and not part.get("thought"):
+                                    call = part["functionCall"]
+                                    calls.append((call.get("name"), call.get("args")))
+                                    self.timing.mark_token()
+                                    yielded = True
+                                continue
                             text = part.get("text")
                             if text and not part.get("thought"):
                                 self.timing.mark_token()
@@ -170,12 +287,17 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
+                        if cand.get("finishReason"):
+                            finished = cand["finishReason"] == "STOP"
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        cached = usage.get("cachedContentTokenCount")
+                        if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                            self.timing.cached_tokens = cached
             except ProviderError as exc:
                 # Some models reject a thinking setting with HTTP 400: drop it
                 # once and retry, reusing the frames encoded for this turn.
@@ -194,6 +316,8 @@ class GeminiProvider:
             if retried and yielded:
                 self.thinking = None
             self.timing.mark_done()
+            if planner:
+                yield commands(calls, finished and not self.timing.truncated)
             return
 
 

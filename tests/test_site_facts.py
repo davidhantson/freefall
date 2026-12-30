@@ -111,10 +111,10 @@ def test_platform_pages_name_the_downloads_first_and_give_install_steps():
 def test_home_page_has_a_dated_whats_new_linking_the_release():
     text = (SITE / "index.html").read_text(encoding="utf-8")
     section = text.split('id="whats-new"', 1)[1].split("<h2", 1)[0]
-    assert "v0.3.1" in text.split('id="whats-new"', 1)[1][:80]
-    assert "23 Dec 2026" in section
-    assert re.search(REPO_URL + r"/releases/tag/v0\.3\.1", section)
-    assert '"softwareVersion": "0.3.1"' in text and "/releases/tag/v0.3.1" in text.split('"downloadUrl"', 1)[1][:80]
+    assert "v0.6.0" in text.split('id="whats-new"', 1)[1][:80]
+    assert "30 Dec 2026" in section
+    assert re.search(REPO_URL + r"/releases/tag/v0\.6\.0", section)
+    assert '"softwareVersion": "0.6.0"' in text and "/releases/tag/v0.6.0" in text.split('"downloadUrl"', 1)[1][:80]
 
 
 def test_llms_txt_says_freefall_is_not_macos_only():
@@ -292,3 +292,32 @@ def test_narrow_tables_label_every_cell_for_the_stacked_phone_layout():
             tbody = table.split("<tbody>", 1)[1]
             cells = re.findall(r"<td\b[^>]*>", tbody)
             assert cells and all("data-label=" in c for c in cells), p.relative_to(SITE)
+
+
+def test_readme_has_windows_steps_that_work_after_the_msi():
+    """Public #2555, #2393, #2398: the README had no Windows steps, and its
+    `freefall run` and `freefall doctor` examples were "not recognized" on
+    Windows. The Windows section names the MSI, the commands the MSI puts on
+    PATH (freefall-brain, freefall-windows and freefall; the build writes
+    freefall-brain and freefall with make_launcher.py) and a doctor command,
+    each of which ships."""
+    # The dev tree renders the public README from scripts/public; the exported tree has it at the root.
+    public = ROOT / "scripts" / "public" / "README.md"
+    readme = (public if public.is_file() else ROOT / "README.md").read_text(encoding="utf-8")
+    start = readme.index("**Windows x64 preview.**")
+    section = readme[start : readme.index("\n**", start + 1)]
+    for needle in (
+        "Freefall-windows-x64.msi",
+        "`freefall-brain --provider fake:demo --decider local`",
+        "`freefall-windows --fake --text hi`",
+        "`freefall doctor`",
+        "opened after the install",
+    ):
+        assert needle in section, needle
+    assert (ROOT / "clients" / "windows" / "packaging" / "freefall-brain.py").is_file()
+    build = (ROOT / "clients" / "windows" / "packaging" / "build-msi.ps1").read_text(encoding="utf-8")
+    assert 'make_launcher.py") (Join-Path $Stage "bin")' in build
+    # Step 3 of the agent install names the permission Drive and Live need.
+    steps = readme[readme.index("Steps for you, in the Freefall window that opens:") :]
+    step3 = next(line for line in steps.splitlines() if line.startswith("3. "))
+    assert "Input Monitoring" in step3, step3

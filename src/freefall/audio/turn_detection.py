@@ -8,6 +8,7 @@ References:
 https://github.com/huggingface/speech-to-speech/blob/v1.1.0/src/speech_to_speech/VAD/smart_turn.py
 https://github.com/snakers4/silero-vad/blob/master/src/silero_vad/utils_vad.py
 """
+
 from __future__ import annotations
 
 import logging
@@ -58,9 +59,14 @@ class Silero:
         np = self.np
         samples = np.frombuffer(self.convert(pcm), dtype="<i2").astype(np.float32) / 32768
         data = np.concatenate((self.context, samples.reshape(1, -1)), axis=1)
-        probability, self.state = self.session.run(None, {
-            "input": data, "state": self.state, "sr": np.array(MODEL_RATE, dtype=np.int64),
-        })
+        probability, self.state = self.session.run(
+            None,
+            {
+                "input": data,
+                "state": self.state,
+                "sr": np.array(MODEL_RATE, dtype=np.int64),
+            },
+        )
         self.context = data[:, -64:]
         return float(probability.reshape(-1)[0])
 
@@ -82,13 +88,19 @@ class SmartTurn:
         np = self.np
         # The model accepts the last eight seconds; left padding matches
         # its training and the upstream Speech-to-Speech analyzer.
-        pcm = pcm[-8 * RATE * 2:]
+        pcm = pcm[-8 * RATE * 2 :]
         audio = np.frombuffer(self.convert(pcm), dtype="<i2").astype(np.float32) / 32768
         length = MODEL_RATE * 8
         audio = np.pad(audio, (max(0, length - audio.size), 0))[-length:]
-        features = self.features(audio, sampling_rate=MODEL_RATE, return_tensors="np",
-                                 padding="max_length", max_length=length,
-                                 truncation=True, do_normalize=True)
+        features = self.features(
+            audio,
+            sampling_rate=MODEL_RATE,
+            return_tensors="np",
+            padding="max_length",
+            max_length=length,
+            truncation=True,
+            do_normalize=True,
+        )
         result = self.session.run(None, {self.input_name: np.asarray(features.input_features, dtype=np.float32)})
         p = float(np.asarray(result[0]).reshape(-1)[0])
         if not np.isfinite(p):
@@ -123,7 +135,7 @@ class SmartTurnVAD:
 
     def _remember(self, pcm):
         self.pre.extend(pcm)
-        del self.pre[:max(0, len(self.pre) - self._samples(PRE_ROLL_MS) * 2)]
+        del self.pre[: max(0, len(self.pre) - self._samples(PRE_ROLL_MS) * 2)]
 
     def _next_turn(self):
         self.audio.clear()
@@ -208,5 +220,7 @@ def load_detector(model_dir, convert):
         silero.reset()
         smart.complete(bytes(RATE * 2))
     except Exception as exc:
-        raise RuntimeError("Cannot load Silero and Smart Turn: " + type(exc).__name__ + ". Check the installed turn models.") from exc
+        raise RuntimeError(
+            "Cannot load Silero and Smart Turn: " + type(exc).__name__ + ". Check the installed turn models."
+        ) from exc
     return SmartTurnVAD(silero, smart)

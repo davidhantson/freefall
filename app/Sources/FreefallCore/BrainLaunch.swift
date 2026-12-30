@@ -14,6 +14,11 @@ public enum BrainLaunch {
         public let keyHint: String  // where to get a key, plain words
         /// Replays a fixed script without looking at the screen: dry run only.
         public var scripted: Bool { vendor == "fake" }
+        /// The model the brain runs for `value`: trimmed, or the default when blank.
+        public func resolvedModel(_ value: String?) -> String {
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? defaultModel : trimmed
+        }
     }
 
     /// What a change of provider, model or key does to a running setup.
@@ -42,9 +47,9 @@ public enum BrainLaunch {
 
     public static let providers: [Provider] = [
         Provider(name: "OpenRouter", vendor: "openrouter", keyAccount: "OPENROUTER_API_KEY",
-                 defaultModel: "anthropic/claude-haiku-5.5", keyHint: "One key for many models: openrouter.ai/keys"),
+                 defaultModel: "openai/gpt-6.1-terra", keyHint: "One key for many models: openrouter.ai/keys"),
         Provider(name: "OpenAI", vendor: "openai", keyAccount: "OPENAI_API_KEY",
-                 defaultModel: "gpt-6-luna", keyHint: "platform.openai.com/api-keys"),
+                 defaultModel: "gpt-6.1-terra", keyHint: "platform.openai.com/api-keys"),
         Provider(name: "Anthropic", vendor: "anthropic", keyAccount: "ANTHROPIC_API_KEY",
                  defaultModel: "claude-haiku-5-5", keyHint: "console.anthropic.com/settings/keys"),
         Provider(name: "Gemini", vendor: "gemini", keyAccount: "GEMINI_API_KEY",
@@ -196,6 +201,19 @@ public enum BrainLaunch {
     public static let ownBrainMissingNote = "The brain Freefall started is not running, so Freefall did not connect. Retry, "
         + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
 
+    /// The brain's 1008 close when it refuses Drive from a client that did not
+    /// start it (`server/session.py` `DRIVE_REFUSED`): a brain started by hand
+    /// takes Drive only with `drive_allowed = true` in its own config. The
+    /// brain is there; the popover says this instead of "Not reachable" (public #2862).
+    public static func isDriveRefusal(_ reason: String) -> Bool {
+        reason.hasPrefix("closed by the brain (1008): drive refused:")
+            || reason.hasPrefix("closed (1008): drive refused:")
+    }
+
+    public static let driveRefusedNote = "This brain was started outside Freefall, so it does not take Drive from the app. "
+        + "Background and Dry Run still work. For Drive, quit that brain and turn on Start the brain automatically "
+        + "in Settings > Brain, or set drive_allowed = true in that brain's config and start it again."
+
     /// Constant-time comparison of two proofs.
     public static func proofsMatch(_ a: String, _ b: String) -> Bool {
         let x = Array(a.utf8), y = Array(b.utf8)
@@ -216,9 +234,14 @@ public enum BrainLaunch {
 
     /// Plain words when the app talks to a brain it did not start: keys saved
     /// in the app are not pushed to it.
+    /// The URL is shown in its display form (`displayURL`): no user name,
+    /// password, query or fragment, so a token in it never reaches the UI.
+    /// A brain on another machine gets `remoteNote` first.
     public static func externalBrainNote(brainURL: String, provider name: String, keySaved: Bool) -> String {
         let p = provider(named: name)
-        var note = "Using the brain already running at \(brainURL)."
+        let url = URLComponents(string: brainURL.trimmingCharacters(in: .whitespacesAndNewlines))?.url
+        var note = url.flatMap(remoteNote).map { $0 + " " } ?? ""
+        note += "Using the brain already running at \(url.map(displayURL) ?? "the address in Settings > Brain")."
         if let account = p.keyAccount, keySaved {
             note += " Your \(p.name) key is saved in Freefall, but this brain was started outside the app and uses its own environment (\(account))."
         }
@@ -302,7 +325,7 @@ public enum BrainLaunch {
     /// another provider than the one selected now.
     public static func everyKeyAccount(stored: [String]) -> [String] {
         var out: [String] = []
-        let known = providers.compactMap(\.keyAccount) + ["GEMINI_API_KEY", "OPENAI_API_KEY"]
+        let known = keyAccounts + ["GEMINI_API_KEY", "OPENAI_API_KEY"]
         for a in known + stored where !a.isEmpty && !out.contains(a) { out.append(a) }
         return out
     }
@@ -313,11 +336,17 @@ public enum BrainLaunch {
 
     /// What to run once before the Local model works: the exact `ollama pull`
     /// for the model that will be used (the default when the field is empty).
-    /// Freefall never downloads it, so the onboarding names the command.
+    /// Freefall never downloads it, so the onboarding names the command. A
+    /// cloud tag is not on this Mac, and the hint says where it runs.
     public static func localPullHint(model: String) -> String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let local = provider(named: "Local")
         let name = m.isEmpty ? local.defaultModel : m
+        if Disclosure.isOllamaCloud(name) {
+            // A cloud tag: Ollama on this Mac passes the requests on to its own servers.
+            return "Ollama's cloud: \(name) runs on Ollama's servers, not on this Mac, so your screen goes there. "
+                + "Install Ollama and sign in to it, then run ollama pull \(name) once in Terminal."
+        }
         let size = name == local.defaultModel ? " (a 3.3 GB download)" : ""
         return "Ollama on this Mac. No key, no cloud. Install Ollama, then run ollama pull \(name) once in "
             + "Terminal\(size). Freefall never downloads it for you."
@@ -326,20 +355,163 @@ public enum BrainLaunch {
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
     public static func spec(provider name: String, model: String) -> String {
         let p = provider(named: name)
-        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(p.vendor):\(m.isEmpty ? p.defaultModel : m)"
+        return "\(p.vendor):\(p.resolvedModel(model))"
     }
 
-    /// An absolute WebSocket endpoint from the app's Brain settings.
-    public static func sessionURL(_ value: String) -> URL? {
+    /// Where a brain URL points. Screen frames go to that machine.
+    public enum HostKind: Equatable, Sendable {
+        /// This Mac: 127.0.0.0/8, ::1, localhost.
+        case loopback
+        /// A private address on the local network, typed as an IP literal
+        /// (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10) or
+        /// an mDNS name ending in `.local`. Any other name could resolve
+        /// anywhere, so it counts as remote.
+        case lan
+        /// Anything else, including names that only look local.
+        case remote
+    }
+
+    public static func hostKind(_ rawHost: String) -> HostKind {
+        var host = rawHost.lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        if host.hasSuffix(".") { host = String(host.dropLast()) }
+        if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" { return .loopback }
+        if let o = ipv4Octets(host) {
+            switch (o[0], o[1]) {
+            case (127, _): return .loopback
+            case (10, _), (192, 168), (169, 254): return .lan
+            case (172, 16...31): return .lan
+            default: return .remote
+            }
+        }
+        if host.contains(":") {  // IPv6 literal (scope id allowed: fe80::1%en0)
+            let head = host.split(separator: ":", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            guard let first = UInt16(head.isEmpty ? "0" : head, radix: 16) else { return .remote }
+            if first & 0xFE00 == 0xFC00 || first & 0xFFC0 == 0xFE80 { return .lan }
+            return .remote
+        }
+        if host.hasSuffix(".local"), host.count > ".local".count,
+           host.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." }) { return .lan }
+        return .remote
+    }
+
+    /// Strict dotted-quad only: shorthand forms such as `127.1` or
+    /// `0x7f.0.0.1` are not read as addresses (they count as remote).
+    static func ipv4Octets(_ host: String) -> [Int]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [Int] = []
+        for p in parts {
+            guard (1...3).contains(p.count), p.allSatisfy(\.isASCII), p.allSatisfy(\.isNumber),
+                  let n = Int(p), n <= 255, p.count == 1 || p.first != "0" else { return nil }
+            out.append(n)
+        }
+        return out
+    }
+
+    /// The outcome of checking a brain URL from Settings > Brain.
+    public enum URLCheck: Equatable, Sendable {
+        case ok(URL)
+        /// Not an absolute ws:// or wss:// URL with a host.
+        case invalid
+        /// Plain ws:// to a LAN address the user has not allowed yet.
+        case plainLANNotAllowed(host: String)
+        /// Plain ws:// to an address outside this Mac and the local network.
+        case plainRemote
+    }
+
+    /// Plain `ws` only to this Mac, or to the one LAN host the user allowed
+    /// in Settings > Brain (`allowedLANHost`, compared case-insensitively).
+    /// Everything else needs `wss`.
+    public static func checkSessionURL(_ value: String, allowedLANHost: String? = nil) -> URLCheck {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(), ["ws", "wss"].contains(scheme),
               let host = components.host, !host.isEmpty,
               components.fragment == nil,
-              components.port.map({ (1...65535).contains($0) }) ?? true
-        else { return nil }
-        return components.url
+              components.port.map({ (1...65535).contains($0) }) ?? true,
+              let url = components.url
+        else { return .invalid }
+        guard scheme == "ws" else { return .ok(url) }
+        switch hostKind(host) {
+        case .loopback:
+            return .ok(url)
+        case .lan:
+            let allowed = allowedLANHost.map { $0.lowercased() == host.lowercased() } ?? false
+            return allowed ? .ok(url) : .plainLANNotAllowed(host: host)
+        case .remote:
+            return .plainRemote
+        }
+    }
+
+    /// An absolute WebSocket endpoint from the app's Brain settings, or nil
+    /// when `checkSessionURL` refuses it.
+    public static func sessionURL(_ value: String, allowedLANHost: String? = nil) -> URL? {
+        if case .ok(let url) = checkSessionURL(value, allowedLANHost: allowedLANHost) { return url }
+        return nil
+    }
+
+    /// Plain words for a refused brain URL. Never repeats the URL.
+    public static func refusal(_ check: URLCheck) -> String? {
+        switch check {
+        case .ok: return nil
+        case .invalid: return "Enter a valid ws:// or wss:// address in Settings > Brain."
+        case .plainLANNotAllowed(let host):
+            return "Plain ws:// sends your screen unencrypted. To use the brain at \(host) on your network, "
+                + "allow it in Settings > Brain, or use wss://."
+        case .plainRemote:
+            return "Plain ws:// works only for this Mac or a local network address you allow. "
+                + "Use wss:// for a brain on another machine."
+        }
+    }
+
+    /// The URL as Freefall shows it: scheme, host, port and path only. User
+    /// name, password, query (where tokens and keys usually go) and fragment
+    /// are dropped.
+    public static func displayURL(_ url: URL) -> String {
+        guard var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "the brain" }
+        c.user = nil
+        c.password = nil
+        c.query = nil
+        c.fragment = nil
+        return c.string ?? "the brain"
+    }
+
+    /// A visible note when frames leave this Mac; nil for loopback.
+    public static func remoteNote(_ url: URL) -> String? {
+        guard let host = url.host else { return nil }
+        let place = url.port.map { "\(host):\($0)" } ?? host
+        switch hostKind(host) {
+        case .loopback:
+            return nil
+        case .lan:
+            return "Your screen frames go to another machine on your network (\(place))."
+        case .remote:
+            return "Your screen frames go to another machine (\(place))."
+        }
+    }
+
+    /// The parts of a brain URL that may hold a credential: user name,
+    /// password, every query value, the fragment.
+    public static func urlSecrets(_ url: URL) -> [String] {
+        guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return [] }
+        var out = [c.user, c.password, c.fragment].compactMap { $0 }
+        out += (c.queryItems ?? []).compactMap(\.value)
+        out += [c.percentEncodedUser, c.percentEncodedPassword].compactMap { $0 }
+        out += (c.percentEncodedQueryItems ?? []).compactMap(\.value)
+        return out.filter { !$0.isEmpty }
+    }
+
+    /// Text about a connection (a close reason, an error) with the brain URL
+    /// in its display form and every credential in it removed. Credential
+    /// values of 4 or more characters are replaced wherever they appear; the
+    /// usual token shapes go through `redact` as well.
+    public static func scrub(_ text: String, url: URL) -> String {
+        var t = text.replacingOccurrences(of: url.absoluteString, with: displayURL(url))
+        for s in Set(urlSecrets(url)).sorted(by: { $0.count > $1.count }) where s.count >= 4 {
+            t = t.replacingOccurrences(of: s, with: "[redacted]")
+        }
+        return redact(t, secrets: [])
     }
 
     /// Host and port when the brain URL points at this Mac (the only case the app starts a brain).

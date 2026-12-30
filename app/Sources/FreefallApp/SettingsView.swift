@@ -71,7 +71,7 @@ struct SettingsView: View {
         Form {
             Section(header: FormHeader("Behaviour")) {
                 LabeledContent("Input mode") {
-                    ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 320)
+                    ModeSegments(mode: state.modePick, driveAllowed: state.driveConsent).frame(width: 320)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
@@ -132,7 +132,7 @@ struct SettingsView: View {
             Stepper(value: $state.countdown, in: 1...10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack { Text("Countdown"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
-                    Text("How long a confirmation waits. If you don't choose Now, Freefall does not do it.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("How long a confirmation waits. If time runs out, Freefall cancels the action.").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             Toggle(isOn: $state.driveConsent) {
@@ -161,10 +161,23 @@ struct SettingsView: View {
                     if state.offersRetry { Button("Retry") { state.connect() } }
                 }
             }
+            if let remote = state.remoteBrainNote, state.brainNote?.hasPrefix(remote) != true {
+                Label(remote, systemImage: "network").font(T.callout).foregroundStyle(P.ink)
+            }
             if let note = state.brainNote {
                 Text(note).font(T.callout).foregroundStyle(P.ink2).textSelection(.enabled)
             }
-            if state.provider == "Ebi" {
+            if let host = state.lanHostAwaitingAllow {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Plain ws:// to \(host) is unencrypted: anyone on your network could see your screen frames.")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                    Button("Allow plain ws:// to \(host)") {
+                        state.allowedLANBrainHost = host
+                        state.connect()
+                    }
+                }
+            }
+            if state.usesLocalVoice {
                 LabeledContent("Brain startup") { Text("Automatic") }
             } else {
                 Toggle(isOn: $state.autoStartBrain) {
@@ -177,18 +190,14 @@ struct SettingsView: View {
             }
             LabeledContent("Provider and model") {
                 HStack {
-                    Picker("", selection: Binding(get: { state.provider }, set: { name in
-                        state.provider = name
-                        state.model = ModelChoice.preselectedModel(provider: name)
-                        state.brainSettingsChanged()
-                    })) {
+                    Picker("", selection: Binding(get: { state.provider }, set: { state.chooseModel($0) })) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
                     }.labelsHidden().frame(width: 110)
-                    TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
+                    TextField(ModelChoice.preselectedModel(provider: state.provider), text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
                         .onSubmit { state.brainSettingsChanged() }
                 }
             }
-            if state.provider == "Ebi" {
+            if state.usesLocalVoice {
                 TextField("Inference URL (…/v1)", text: $state.ebiPlannerURL)
                     .onSubmit { state.brainSettingsChanged() }
                 TextField("Open WebUI URL (https://…)", text: $state.ebiWebUIURL)
@@ -268,8 +277,8 @@ struct SettingsView: View {
                 }
                 Text(state.sendingText + ".").font(T.callout).foregroundStyle(P.ink2)
                 Text(state.captureMode == .screen
-                     ? "Every window on the display you are using streams to the model while Freefall runs, plus your voice and the text of the app you are using."
-                     : "Only that app's windows are sent; everything else is blacked out, and Freefall reads and acts in that app only.")
+                     ? "Freefall sees your whole screen — not just one page or window — so it can work across apps, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice."
+                     : "Private mode (one app only): only that app's windows are sent; everything else is blacked out, and Freefall reads and acts in that app only. Multi-app tasks need whole screen.")
                     .font(T.callout).foregroundStyle(P.ink2)
                 if state.companion.memoryEnabled {
                     Text(state.shownRecipients.isEmpty ? Disclosure.memoryLocal : Disclosure.memorySent)
@@ -284,7 +293,7 @@ struct SettingsView: View {
                 Toggle("Let the model see Freefall", isOn: $state.letModelSeeFreefall)
                 Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
                 Toggle("Hide password managers", isOn: $state.hidePasswordManagers)
-                Text("On: the visible part of 1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Keychain Access, Passwords and password prompt windows is black in every frame. Browser extension popups are not covered.")
+                Text("On: the visible part of 1Password, Bitwarden, KeePassXC, KeePassium, Strongbox, MacPass, Dashlane, LastPass, Proton Pass, Keychain Access, Passwords and password prompt windows is black in every frame. Browser extension popups are not covered.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             memorySection
@@ -335,7 +344,7 @@ struct SettingsView: View {
     var shortcuts: some View {
         Form {
             Section(header: FormHeader("Keys")) {
-                LabeledContent("Local voice (toggle)") {
+                LabeledContent(state.usesLocalVoice ? "Local voice (toggle)" : "Push to talk (hold)") {
                     ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open],
                                      clearable: false) { s in
                         if let s { state.companion.talk = s }
@@ -380,15 +389,16 @@ struct SettingsView: View {
                     }
                 }
                 LabeledContent("Format") { Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink2) }
-                Text("The microphone stays open while Local voice is on. The microphone button records a single request. A chosen microphone that is unplugged falls back to the system default.")
+                Text(state.usesLocalVoice
+                     ? "The microphone stays open while Local voice is on. The microphone button records a single request. A chosen microphone that is unplugged falls back to the system default."
+                     : "The microphone opens while you hold the talk keys, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
-            if state.provider == "Ebi" {
+            if state.usesLocalVoice {
                 Section(header: FormHeader("Speech to text")) {
                     LabeledContent("Recognition") { Text("Whisper Turbo + VoiceIO") }
                     LabeledContent("Endpoint detection") { Text("Silero + Smart Turn") }
                     LabeledContent("Language") { Text("Server default") }
-                    LabeledContent("Transcript restoration") { Text("Glimmer") }
                 }
             } else {
                 Section(header: FormHeader("Speech to text")) {
@@ -415,52 +425,57 @@ struct SettingsView: View {
                 }
                 SpeechRecognitionSection(state: state)
             }
-            Section(header: FormHeader("Spoken replies")) {
-                Toggle(isOn: $state.voiceOn) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Speak replies")
-                        Text("Off by default. Answers are always written on screen; this reads them out loud too.")
-                            .font(T.callout).foregroundStyle(P.ink2)
-                    }
-                }
-                Picker("Voice engine", selection: $state.voiceEngine) {
-                    Text("On this Mac").tag(SpeechSettings.Engine.system)
-                    Text("OpenAI (cloud)").tag(SpeechSettings.Engine.openai)
-                }
-                .disabled(!state.voiceOn)
-                .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
-                Picker("Voice", selection: $state.voiceName) {
-                    Text("Default").tag("")
-                    if state.voiceEngine == .system {
-                        ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
-                    } else {
-                        ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
-                    }
-                }
-                .disabled(!state.voiceOn)
-                HStack {
-                    Text("Rate").accessibilityHidden(true)
-                    Spacer()
-                    Text("Slow").font(T.caption).foregroundStyle(P.ink3)
-                    Slider(value: $state.voiceRate, in: 0...1).frame(width: 150)
-                        .accessibilityLabel("Speech rate")
-                    Text("Fast").font(T.caption).foregroundStyle(P.ink3)
-                }
-                .disabled(!state.voiceOn)
-                LabeledContent("Test") {
-                    Button("Play a test reply") { state.playTestReply() }
-                        .accessibilityHint("Speaks one sample line in the chosen voice. No microphone needed.")
-                }
-                .disabled(!state.voiceOn)
-                Text(state.voiceEngine == .system
-                     ? "Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
-                     : (KeychainStore.has(account: "OPENAI_API_KEY")
-                        ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."
-                        : "Needs an OpenAI key (Settings > Models). Until then replies are spoken on this Mac."))
-                    .font(T.callout).foregroundStyle(P.ink2)
-            }
+            // Only chooses an output voice: hidden while Freefall does not speak back.
+            if Freefall.voiceOutput { spokenReplies }
         }
         .onAppear { microphoneList = state.microphones.inputDevices() }
+    }
+
+    @ViewBuilder var spokenReplies: some View {
+        Section(header: FormHeader("Spoken replies")) {
+            Toggle(isOn: $state.voiceOn) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Speak replies")
+                    Text("Off by default. Answers are always written on screen; this reads them out loud too.")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
+            Picker("Voice engine", selection: $state.voiceEngine) {
+                Text("On this Mac").tag(SpeechSettings.Engine.system)
+                Text("OpenAI (cloud)").tag(SpeechSettings.Engine.openai)
+            }
+            .disabled(!state.voiceOn)
+            .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
+            Picker("Voice", selection: $state.voiceName) {
+                Text("Default").tag("")
+                if state.voiceEngine == .system {
+                    ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
+                } else {
+                    ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
+                }
+            }
+            .disabled(!state.voiceOn)
+            HStack {
+                Text("Rate").accessibilityHidden(true)
+                Spacer()
+                Text("Slow").font(T.caption).foregroundStyle(P.ink3)
+                Slider(value: $state.voiceRate, in: 0...1).frame(width: 150)
+                    .accessibilityLabel("Speech rate")
+                Text("Fast").font(T.caption).foregroundStyle(P.ink3)
+            }
+            .disabled(!state.voiceOn)
+            LabeledContent("Test") {
+                Button("Play a test reply") { state.playTestReply() }
+                    .accessibilityHint("Speaks one sample line in the chosen voice. No microphone needed.")
+            }
+            .disabled(!state.voiceOn)
+            Text(state.voiceEngine == .system
+                 ? "Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
+                 : (KeychainStore.has(account: "OPENAI_API_KEY")
+                    ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."
+                    : "Needs an OpenAI key (Settings > Models). Until then replies are spoken on this Mac."))
+                .font(T.callout).foregroundStyle(P.ink2)
+        }
     }
 
     @ViewState var launchAtLogin = false
@@ -546,11 +561,16 @@ struct SettingsView: View {
             }
             Picker("App", selection: $noteApp) {
                 Text("Choose a running app").tag("")
-                ForEach(appNotes.choices, id: \.self) { Text($0).tag($0) }
+                ForEach(AppNotesModel.noteChoices(running: appNotes.choices,
+                                                  saved: appNotes.answer.appNames,
+                                                  selected: noteApp), id: \.self) { Text($0).tag($0) }
             }
             TextField("Note", text: $noteText, prompt: Text("One line, up to 200 characters"))
             Button("Add note") {
-                appNotes.add(app: noteApp, note: noteText) { ok in if ok { noteText = "" } }
+                let app = noteApp, note = noteText
+                appNotes.add(app: app, note: note) { ok in
+                    if ok, noteApp == app, noteText == note { noteText = "" }
+                }
             }
             .disabled(appNotes.working || noteApp.isEmpty || noteText.trimmingCharacters(in: .whitespaces).isEmpty)
             if let why = appNotes.error { Text(why).font(T.callout).foregroundStyle(.red) }

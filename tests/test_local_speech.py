@@ -9,6 +9,7 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -55,6 +56,52 @@ def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     assert not local_speech.installed(SPEC)
 
 
+def test_install_rejects_insufficient_space_before_first_download(files, monkeypatch):
+    folder = local_speech.model_dir(SPEC)
+    seen = []
+    progress = []
+
+    def capacity(path):
+        assert path == folder and path.is_dir()
+        return Mock(free=3000)
+
+    monkeypatch.setattr("shutil.disk_usage", capacity)
+    with web(files, seen) as client:
+        with pytest.raises(local_speech.LocalSpeechError) as exc:
+            local_speech.install(SPEC, progress.append, http=client)
+        assert not client.is_closed
+    message = str(exc.value)
+    assert all(str(size) in message for size in (5010, 3000, 2010))
+    assert not seen and not progress and not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("free", [5010, None])
+def test_install_accepts_exact_or_unknown_free_space(files, monkeypatch, free):
+    def capacity(path):
+        if free is None:
+            raise OSError("volume unavailable")
+        return Mock(free=free)
+
+    monkeypatch.setattr("shutil.disk_usage", capacity)
+    with web(files) as client:
+        local_speech.install(SPEC, http=client)
+    assert local_speech.installed(SPEC)
+
+
+def test_install_counts_missing_files_even_if_another_file_is_present(files, monkeypatch):
+    folder = local_speech.model_dir(SPEC)
+    folder.mkdir(parents=True)
+    existing = folder / "a.onnx"
+    existing.write_bytes(files["a.onnx"])
+    seen = []
+    monkeypatch.setattr("shutil.disk_usage", lambda _: Mock(free=9))
+    with web(files, seen) as client:
+        with pytest.raises(local_speech.LocalSpeechError, match="10 bytes"):
+            local_speech.install(SPEC, http=client)
+    assert existing.read_bytes() == files["a.onnx"]
+    assert not seen and not list(folder.glob("*.part"))
+
+
 def test_overlapping_speech_installs_keep_each_download_intact(files):
     second_folder = None
 
@@ -70,6 +117,118 @@ def test_overlapping_speech_installs_keep_each_download_intact(files):
 
     assert folder == second_folder
     assert all((folder / name).read_bytes() == data for name, data in files.items())
+    assert not list(folder.glob("*.part"))
+
+
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_transient_windows_lock_retries_replace_without_redownloading(files, monkeypatch, winerror):
+    real_replace = os.replace
+    attempts: list[Path] = []
+    seen: list[str] = []
+
+    def busy_once(src, dst):
+        attempts.append(src)
+        if len(attempts) == 1:
+            exc = PermissionError("file in use")
+            exc.winerror = winerror
+            raise exc
+        real_replace(src, dst)
+
+    monkeypatch.setattr(local_speech.os, "replace", busy_once)
+    monkeypatch.setattr(local_speech.time, "sleep", lambda _: None)
+    folder = local_speech.install(SPEC, http=web(files, seen))
+
+    assert local_speech.installed(SPEC)
+    assert len(seen) == len(files)
+    assert len(attempts) == len(files) + 1 and attempts[0] == attempts[1]
+    assert not list(folder.glob("*.part"))
+
+
+def test_non_sharing_permission_error_is_not_retried_and_cleans_up(files, monkeypatch):
+    attempts = 0
+
+    def denied(src, dst):
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(local_speech.os, "replace", denied)
+    monkeypatch.setattr(local_speech.time, "sleep", lambda _: None)
+    with pytest.raises(local_speech.LocalSpeechError, match="Cannot save the speech model"):
+        local_speech.install(SPEC, http=web(files))
+
+    assert attempts == 1
+    assert not list(local_speech.model_dir(SPEC).glob("*.part"))
+
+
+def held_open(monkeypatch, name):
+    """os.replace onto `name` fails as Windows does while a reader holds it
+    without FILE_SHARE_DELETE (WinError 5). Returns the replace targets."""
+    real_replace, targets = os.replace, []
+
+    def replace(src, dst):
+        targets.append(Path(dst).name)
+        if Path(dst).name == name:
+            exc = PermissionError(13, "Access is denied")
+            exc.winerror = 5
+            raise exc
+        real_replace(src, dst)
+
+    monkeypatch.setattr(local_speech.os, "replace", replace)
+    monkeypatch.setattr(local_speech.time, "sleep", lambda _: None)
+    return targets
+
+
+def test_reinstall_with_a_valid_file_held_open_keeps_it_without_get_or_replace(files, monkeypatch):
+    folder = local_speech.install(SPEC, http=web(files))
+    targets = held_open(monkeypatch, "a.onnx")
+    seen = []
+    assert local_speech.install(SPEC, http=web(files, seen)) == folder
+    assert seen == [] and targets == []
+    assert (folder / "a.onnx").read_bytes() == files["a.onnx"]
+    assert not list(folder.glob("*.part"))
+
+
+def test_a_damaged_file_held_open_for_good_fails_cleanly_after_the_retries(files, monkeypatch):
+    folder = local_speech.install(SPEC, http=web(files))
+    stale = b"x" * len(files["a.onnx"])
+    (folder / "a.onnx").write_bytes(stale)
+    targets = held_open(monkeypatch, "a.onnx")
+    seen = []
+    with pytest.raises(local_speech.LocalSpeechError, match="Cannot save the speech model: Access is denied"):
+        local_speech.install(SPEC, http=web(files, seen))
+    assert [u.rsplit("/", 1)[-1] for u in seen] == ["a.onnx"]
+    assert targets == ["a.onnx"] * (len(local_speech.SHARING_RETRY_S) + 1)
+    assert (folder / "a.onnx").read_bytes() == stale
+    assert not list(folder.glob("*.part"))
+
+
+def test_reinstall_keeps_verified_model_files_in_place(files, monkeypatch):
+    folder = local_speech.install(SPEC, http=web(files))
+    steps, seen = [], []
+    original_open = Path.open
+
+    def no_temp_writes(path, mode="r", *args, **kwargs):
+        if path.parent == folder and "w" in mode:
+            pytest.fail(f"unnecessary write to {path.name}")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_temp_writes)
+    # On Windows an open reader can prevent replacing the encoder file.
+    with (folder / "a.onnx").open("rb") as reader:
+        assert local_speech.install(SPEC, steps.append, http=web({}, seen)) == folder
+        assert reader.read() == files["a.onnx"]
+    assert not seen and steps == sorted(steps) and steps[-1] == 1.0
+
+
+def test_reinstall_repairs_only_the_damaged_file(files):
+    folder = local_speech.install(SPEC, http=web(files))
+    (folder / "vocab.txt").write_bytes(b"x" * len(files["vocab.txt"]))
+    seen = []
+    with (folder / "a.onnx").open("rb"):
+        local_speech.install(SPEC, http=web(files, seen))
+    assert [u.rsplit("/", 1)[-1] for u in seen] == ["vocab.txt"]
+    assert (folder / "vocab.txt").read_bytes() == files["vocab.txt"]
     assert not list(folder.glob("*.part"))
 
 
@@ -140,6 +299,131 @@ def test_install_reuses_a_verified_copy(files, tmp_path):
     seen = []
     local_speech.install(SPEC, copies=[other], http=web(files, seen))
     assert local_speech.installed(SPEC) and [u.rsplit("/", 1)[-1] for u in seen] == ["vocab.txt"]
+
+
+def no_client(*_, **__):
+    raise AssertionError("an HTTP client was built for a local install")
+
+
+@pytest.mark.parametrize(
+    "needed, free, shortfall",
+    [
+        (5010, 3000, "2010 more bytes"),
+        (640_100_010, 500_000_000, "140100010 more bytes (140.1 MB)"),
+        (640_100_010, 640_100_000, "10 more bytes"),
+    ],
+)
+def test_speech_model_command_reports_space_shortfall_before_creating_a_client(
+    files, monkeypatch, capsys, needed, free, shortfall
+):
+    # Set the advertised size without allocating or downloading a large model.
+    model = local_speech.MODELS[SPEC]
+    monkeypatch.setitem(model.files, "a.onnx", ("onnx/a.onnx", needed - len(files["vocab.txt"]), "unused"))
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
+    monkeypatch.setattr("shutil.disk_usage", lambda _: Mock(free=free))
+    monkeypatch.setattr(httpx, "Client", no_client)
+    monkeypatch.setattr("signal.signal", lambda *_: None)
+    assert main(["speech-model", "install", SPEC]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("error Not enough disk space")
+    assert f"Free at least {shortfall} and try again." in out
+    assert "ready" not in out
+    assert "(0.0 MB)" not in out
+    if free == 500_000_000:
+        assert "640100010 bytes (640.1 MB)" in out
+        assert "500000000 bytes (500.0 MB)" in out
+
+
+def test_a_local_install_builds_no_client_even_when_the_ca_file_is_missing(files, tmp_path, monkeypatch):
+    # Public report: SSL_CERT_FILE named a missing file and an install from
+    # local copies alone raised FileNotFoundError before reading any copy.
+    other = tmp_path / "other"
+    (other / "tiny/onnx").mkdir(parents=True)
+    (other / "tiny/onnx/a.onnx").write_bytes(files["a.onnx"])
+    (other / "tiny/vocab.txt").write_bytes(files["vocab.txt"])
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+    monkeypatch.setattr(httpx.Client, "__init__", no_client)
+    monkeypatch.setattr(httpx.Client, "send", no_client)
+    local_speech.install(SPEC, copies=[other])
+    assert local_speech.installed(SPEC)
+    # Installed files count as local copies too: a second install reads nothing.
+    local_speech.install(SPEC, copies=[])
+    assert local_speech.installed(SPEC)
+
+
+@pytest.mark.parametrize("var", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+def test_a_download_with_a_missing_ca_path_names_the_variable_and_the_path(files, tmp_path, monkeypatch, var):
+    missing = tmp_path / "missing.pem"
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setenv(var, str(missing))
+    monkeypatch.setattr(httpx.Client, "send", no_client)
+    with pytest.raises(local_speech.LocalSpeechError) as err:
+        local_speech.install(SPEC, copies=[])
+    message = str(err.value)
+    assert var in message and str(missing) in message and "\n" not in message
+    assert not local_speech.installed(SPEC) and not list(local_speech.model_dir(SPEC).glob("*.part"))
+
+
+def test_a_ca_file_that_is_not_certificates_gives_a_plain_message(files, tmp_path, monkeypatch):
+    bad = tmp_path / "bad.pem"
+    bad.write_text("not a certificate")
+    monkeypatch.setenv("SSL_CERT_FILE", str(bad))
+    monkeypatch.setattr(httpx.Client, "send", no_client)
+    with pytest.raises(local_speech.LocalSpeechError, match="CA certificates.*SSL_CERT_FILE"):
+        local_speech.install(SPEC, copies=[])
+
+
+def test_a_one_shot_list_of_copies_serves_every_file(files, monkeypatch, tmp_path):
+    other = tmp_path / "other"
+    (other / "tiny/onnx").mkdir(parents=True)
+    (other / "tiny/onnx/a.onnx").write_bytes(files["a.onnx"])
+    (other / "tiny/vocab.txt").write_bytes(files["vocab.txt"])
+    monkeypatch.setattr(httpx, "Client", no_client)
+    folder = local_speech.install(SPEC, copies=iter([other]))
+    assert all((folder / name).read_bytes() == data for name, data in files.items())
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("private path"), ValueError("private proxy")])
+def test_download_setup_error_reaches_the_speech_model_command(files, monkeypatch, capsys, error):
+    def broken_client(**kwargs):
+        raise error
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
+    monkeypatch.setattr(httpx, "Client", broken_client)
+    monkeypatch.setattr("signal.signal", lambda *_: None)
+    assert main(["speech-model", "install", SPEC]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("error ") and "download" in out.lower()
+    assert "private" not in out and "ready" not in out
+    assert not local_speech.installed(SPEC)
+
+
+def test_download_client_is_shared_and_only_closed_by_its_owner(files, monkeypatch):
+    seen = []
+    client = web(files, seen)
+    create = Mock(return_value=client)
+    with web(files) as supplied:
+        monkeypatch.setattr(httpx, "Client", create)
+        local_speech.install(SPEC)
+        assert len(seen) == len(files) and client.is_closed
+        local_speech.remove(SPEC)
+        local_speech.install(SPEC, http=supplied)
+        assert not supplied.is_closed
+    create.assert_called_once()
+
+
+def test_install_closes_its_download_client_on_failure(files, monkeypatch):
+    client = web({})
+    monkeypatch.setattr(httpx, "Client", Mock(return_value=client))
+    with pytest.raises(local_speech.LocalSpeechError):
+        local_speech.install(SPEC)
+    assert client.is_closed
+    assert not local_speech.installed(SPEC)
 
 
 def test_speech_model_command(files, monkeypatch, capsys):
@@ -261,3 +545,16 @@ def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
 def test_language_follows_the_user(monkeypatch):
     monkeypatch.setenv("FREEFALL_SPEECH_LANGUAGE", "fr-FR")
     assert local_speech.language(("en", "de", "es", "fr")) == "fr"
+
+
+@pytest.mark.parametrize(
+    ("override", "lang", "expected"), [("it_IT.UTF-8", "en_US.UTF-8", "it"), ("", "fr.UTF-8", "fr")]
+)
+def test_language_follows_the_effective_linux_messages_locale(monkeypatch, override, lang, expected):
+    monkeypatch.setattr(local_speech.sys, "platform", "linux")
+    monkeypatch.delenv("FREEFALL_SPEECH_LANGUAGE", raising=False)
+    monkeypatch.delenv("LC_MESSAGES", raising=False)
+    monkeypatch.setenv("LC_ALL", override)
+    monkeypatch.setenv("LANG", lang)
+
+    assert local_speech.language(("en", "fr", "it")) == expected

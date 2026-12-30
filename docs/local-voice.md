@@ -1,6 +1,9 @@
 # Local voice in the Ebison fork
 
-This is a continuous **turn-based** voice lane. It uses Freefall's existing microphone, energy VAD, configured STT, planner and command executor. It does not create a cloud Live model. No partial transcript triggers a computer action; only final recognition starts a task.
+The Ebi profile uses Freefall's microphone, local turn detection, shared
+Whisper Turbo and VoiceIO through Open WebUI, and the configured Muse-Glimmer
+planner. A partial transcript may start inference. Only a final transcript
+can authorize planning for execution, subject to Freefall's action checks.
 
 ## Install or update the Mac app
 
@@ -10,23 +13,31 @@ installs the local endpoint-detection models, and installs the app in
 Applications. Open **Freefall** via Spotlight. The app starts its own brain;
 no Terminal session, shell exports or separately launched brain are required.
 
-The first `make install` selects **Ebi** and automatic brain startup. It
-imports previously configured non-secret endpoints from the trusted user TOML
-or the old shell, leaving saved native preferences alone. In **Settings >
-Models**, enter the inference, NeLF and Nemotron URLs only if they were not
-already configured. Save the Glimmer and Nemotron keys (and NeLF key if
-required) using the existing API keys picker. Updates keep these settings.
-Glimmer planning, the dual recognition chain and endpointing are integral to
-Ebi, rather than user-facing experimental switches. Settings persist in UserDefaults, used
-only by the app-owned brain; the keys remain in the login Keychain. Ebi is
-for your trusted network and permits the existing private HTTP/WS endpoints.
-Without configured endpoints the voice lane reports an error rather than
-sending your audio to an unrelated service. Local decider, norm1000, AX-first,
-high initial and recovery planning, low execution and low transcript
-normalization are selected when using Glimmer. Use the existing Local voice
-button or global talk shortcut.
+The first Ebi install selects Ebi and automatic brain startup. It imports
+missing endpoint settings from the user's TOML or shell. Updates keep existing
+preferences. In **Settings > Models**, check the inference endpoint and the
+HTTPS Open WebUI site address. Save the two credentials in the Keychain
+using the API keys picker (`OPENAI_COMPATIBLE_API_KEY` and
+`OPEN_WEBUI_API_KEY`). Use only endpoints you control.
 
-## Manual brain (CLI clients only)
+Ebi streams PCM to the authenticated `/api/v1/audio/realtime/transcribe`
+WebSocket. The server delivers provisional text and one final transcription
+with VoiceIO corrections. The existing Memory preference controls whether
+recent conversation and authorized vocabulary can be used. Ebi does not run
+a second recognizer or a second transcript normalization pass. Glimmer uses
+the local decider, norm1000 and Accessibility first, with `xhigh` for initial
+planning and recovery and `low` for execution steps.
+
+## Using Ebi
+
+- Click Local voice or press the configured Talk shortcut once to listen and again to stop. The microphone button records one request. Other profiles retain the native hold-to-talk shortcut.
+- The companion displays provisional text while listening. Continuous mode waits for turn detection before committing the request and remains on for the next turn.
+- Audio is suppressed during task execution. A second command is not queued. Use double Escape for an emergency stop. Native approvals, Drive and takeover still apply.
+- Build the app and brain together. Audio goes to the configured Open WebUI service. Keep credentials and installation-specific addresses out of the repository.
+
+## Optional standalone recognizers (manual CLI clients only)
+
+These settings apply to a separate CLI setup. They are unnecessary for Ebi.
 
 Keep the existing working STT and planner settings. Add to the **owner-controlled** environment of the brain:
 
@@ -41,16 +52,6 @@ export FREEFALL_LOCAL_VOICE_STREAM_URL="wss://your-stt-host/v1/audio/transcripti
 ```
 
 Provide its existing bearer credential through the process environment as `FREEFALL_LOCAL_VOICE_STREAM_API_KEY`; do not commit it. The existing brain cleartext opt-in applies for private HTTP/WS endpoints. Streaming receives 16 kHz PCM and only the new audio suffix after the first VAD pre-roll. The existing configured STT independently recognizes the final utterance. To combine both final hypotheses using the already configured OpenAI-compatible planner, set `FREEFALL_LOCAL_VOICE_NORMALIZE=1`. This uses a low-reasoning Glimmer transcript restoration request only when the hypotheses disagree; no extra inference model or service is required. Set `FREEFALL_STT_LANGUAGE=nl` for Dutch, and optionally `FREEFALL_LOCAL_VOICE_HOTWORDS` to a comma-separated list of terms. The final restored text is the only input to the action planner. This integrates the same STT endpoints and normalization approach, not the internally authenticated Open WebUI conversation transport.
-
-## Use it
-
-- Click Local voice or press the existing global talk shortcut once to begin listening; press again to stop listening. The microphone button still records one request. The original cloud backend remains available in the protocol, but the Mac popover selects the local lane.
-- While speaking, the companion shows provisional text; the popover keeps the full latest transcript and marks whether it is final.
-- After the native VAD's end-of-speech pause, final recognition is sent to the existing planner. No release of the hotkey is needed. The microphone stays on for the next turn.
-- Double Escape remains an emergency stop, including continuous listening. Drive and its takeover behavior are unchanged. Say stop to interrupt an active task. A new task during execution is not queued.
-- The microphone is not a full-duplex conversational audio model. During one final recognition, new audio is not collected. There is no acoustic echo cancellation. Normalization is opt-in for both continuous mode and the single-request microphone path. In the latter, both recognizers process the captured utterance at release. Leave spoken replies disabled when using speakers near the microphone until tested.
-
-The application and brain must be built from the same branch. Set the endpoint to a service you control: audio is sent to the configured STT service(s), not automatically confined to the Mac. No secrets or installation-specific addresses belong in this repository.
 
 ## Verification
 
@@ -67,7 +68,7 @@ CPU, not an external server. No audio is sent to a model download provider.
 This selects the Silero/Smart Turn model pair and upstream Speech-to-Speech
 v1.1.0 thresholds used by Ebi. A silence boundary starts an 800 ms grace for a
 complete turn or 2000 ms for an incomplete turn. Resumed speech cancels that
-boundary and extends the same audio and same Nemotron stream. Unlike the OWUI
+boundary and extends the same audio and recognition stream. Unlike the OWUI
 conversation backend, Freefall starts no desktop action until that grace ends.
 A long continuous utterance is not force-split by the previous 20-second
 energy-gate limit. The older EnergyVAD remains available when no directory is
