@@ -2511,6 +2511,67 @@ class Brain:
             return None
         return candidate + "\n"
 
+    def planner_parts(self, frame, turn, table, *, tasks_summary=None, notes=None):
+        cursor_px = self._cursor_px(frame)
+        a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        parts = dict(
+            task=self.task,
+            frame=frame,
+            turn=turn,
+            max_turns=self.cfg.max_turns,
+            held=self.executor.held.describe(),
+            confirmed=self._planner_history(),
+            confirmed_names=self._names_in_history(),
+            feedback=self.feedback,
+            tasks_summary=self.tasks.summary() if tasks_summary is None else tasks_summary,
+            notes=(self.tasks.notes(a.id) if a and a.status != "done" else []) if notes is None else notes,
+            transcript=self.transcript,
+            cursor_px=cursor_px,
+            hints=self.hints,
+            dry_run=self.cfg.dry_run,
+            space=self.space,
+            elements=table.lines(self.space) if table else None,
+            elements_truncated=bool(table and table.truncated),
+            guide=self.cfg.guide,
+            cache_first=getattr(self.provider, "supports_anticipation", False),
+            app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+        )
+        return parts
+
+    def planner_prompt(self, table):
+        return system_prompt(
+            self.space,
+            pointer=self.pointer is not None and not self.cfg.guide,
+            elements=bool(table),
+            guide=self.cfg.guide,
+            platform=self.cfg.platform,
+            language=self.cfg.language,
+            app_client=self.cfg.app_client,
+            draw=self.cfg.draw,
+            draw_visible=self.cfg.draw_visible,
+        )
+
+    async def preview_planner_request(self, task: str, tasks_summary: str):
+        """Prepare the first planner payload without running the brain or gate."""
+        frames = self.ring.latest(self.cfg.frames_per_turn)
+        if not frames or self._frames_held_now():
+            return None
+        frame = frames[-1]
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        if self._frames_held_now() or (self.frame_ready and not all(self.frame_ready(f) for f in frames)):
+            return None
+        self.task = task
+        parts = self.planner_parts(frame, 1, table, tasks_summary=tasks_summary, notes=[])
+        context = build_context(**parts)
+        options = self._planner_options(1)
+        if self.cfg.ax_fast_path and table and not table.truncated and not self.cfg.guide:
+            messages = [Message("system", AX_FAST_PATH_PROMPT), Message("user", context)]
+            images = ()
+        else:
+            messages = [Message("system", self.planner_prompt(table)), Message("user", context)]
+            images = frames
+        return self.provider.request_payload(messages, images, **options)
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -2550,29 +2611,7 @@ class Brain:
                 f"Use image {len(frames)} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
-        cursor_px = self._cursor_px(frame)
-        a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
-        parts = dict(
-            task=self.task,
-            frame=frame,
-            turn=turn,
-            max_turns=self.cfg.max_turns,
-            held=self.executor.held.describe(),
-            confirmed=self._planner_history(),
-            confirmed_names=self._names_in_history(),
-            feedback=self.feedback,
-            tasks_summary=self.tasks.summary(),
-            notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
-            transcript=self.transcript,
-            cursor_px=cursor_px,
-            hints=self.hints,
-            dry_run=self.cfg.dry_run,
-            space=self.space,
-            elements=table.lines(self.space) if table else None,
-            elements_truncated=bool(table and table.truncated),
-            guide=self.cfg.guide,
-            app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
-        )
+        parts = self.planner_parts(frame, turn, table)
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -2581,17 +2620,7 @@ class Brain:
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        prompt = system_prompt(
-            self.space,
-            pointer=self.pointer is not None and not self.cfg.guide,
-            elements=bool(table),
-            guide=self.cfg.guide,
-            platform=self.cfg.platform,
-            language=self.cfg.language,
-            app_client=self.cfg.app_client,
-            draw=self.cfg.draw,
-            draw_visible=self.cfg.draw_visible,
-        )
+        prompt = self.planner_prompt(table)
         messages = [Message("system", prompt), Message("user", context)]
         planner_options = self._planner_options(turn)
         # A missing/truncated table, a zoom, recovery, or Guide needs the
@@ -4145,3 +4174,4 @@ def timing_table(timings: list[ActionTiming]) -> str:
         cmd = pad(truncate(t.command, 34), 34)
         rows.append(pad(f"{t.turn}.{t.index}", 5) + "  " + cmd + cells)
     return "\n".join(rows)
+

@@ -74,3 +74,39 @@ energy-gate limit. The older EnergyVAD remains available when no directory is
 configured. An explicitly configured but unusable detector reports an error.
 
 Weights: https://github.com/snakers4/silero-vad and https://huggingface.co/pipecat-ai/smart-turn-v3.
+
+## Glimmer anticipatory planning
+
+With the configured `openai-compatible:muse-glimmer...` planner and
+`open-webui:...` speech transport, Freefall starts native cache preparation at
+microphone activation (first PCM for push-to-talk) or a new continuous voice
+turn. It sends the ordinary planner context and available observation using
+`cache_prompt: true`, `n_predict: 0` and a one-token bound for servers that
+ignore the native parameter. This is a separate inference request, not
+incremental modification of an already running llama-server stream.
+
+New Whisper hypotheses are provisional until the final transcript. The latest
+hypothesis can start the ordinary first-turn reasoning request while speech
+continues; a superseded request is cancelled and closed before its replacement.
+The Open WebUI partial protocol exposes a full provisional text, not a
+separate stability flag or token cursor. The server reuses the common prompt
+prefix whenever its native cache permits it. The model still receives the
+full original context, including the image and accessibility data where
+applicable. No slot is reserved and no server setting is changed.
+
+No speculative output enters the action parser. On final transcription only
+the identical full planner request (including observation, context and effort)
+can adopt the buffered stream; otherwise the committed planner runs normally
+with native prefix caching. Instant commands, stop, routines, permissions and
+the existing action gate retain their normal behavior. Changes to screen
+observations, speech and context can therefore invalidate a candidate.
+
+Existing session telemetry records the voice start, first partial, speech end,
+final transcript, speculative request lifecycle, reasoning/first-token times
+and reported prompt/cached/output token counts. A missing server usage value
+is unknown, not zero. Run `python -m pytest tests/test_glimmer_anticipation.py`
+for offline transport, planner, transcript correction and cancellation tests.
+Native zero-generation behavior, GPU cancellation, multimodal cache hit rates,
+end-of-speech latency and quality must additionally be measured against the
+deployed engine; disconnecting the HTTP stream alone does not prove that the
+GPU has stopped.

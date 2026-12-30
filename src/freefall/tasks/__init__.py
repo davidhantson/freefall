@@ -70,13 +70,28 @@ class TaskStore:
     def _row(self, r) -> Task:
         return Task(r[0], r[1], r[2])
 
-    def add(self, title: str, activate: bool = False) -> Task:
+    def reserve_voice_id(self) -> int:
+        """Reserve a hub id (or predict the next local id) without writing a task."""
+        if self.next_id:
+            return self.next_id()
+        return int(self.db.execute("SELECT COALESCE(MAX(id), 0) FROM tasks").fetchone()[0]) + 1
+
+    def voice_summary(self, title: str, reserved_id: int) -> str:
+        """The summary a new active task would see; no pending task is published."""
+        rows = [(t.id, t.title, "queued" if t.status == "active" else t.status)
+                for t in self.list() if t.status != "done"]
+        rows.append((reserved_id, title, "active"))
+        return "\n".join(f"#{i} [{status}] {name}" for i, name, status in sorted(rows))
+
+    def add(self, title: str, activate: bool = False, *, reserved_voice_id: int | None = None) -> Task:
         now = time.time()
         # The id first: if asking for it fails, nothing has changed yet, and the
         # active task stays active (public #1178 review: a failed id used to
         # leave the active task queued in an open transaction the next write
         # committed).
-        new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
+        new_id = reserved_voice_id
+        if new_id is None or self.get(new_id) is not None:
+            new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
         status = "queued"
         with self.db:  # one transaction: both changes, or neither
             if activate or self.active() is None:
@@ -180,3 +195,4 @@ class TaskStore:
     def summary(self) -> str:
         rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status!='done' ORDER BY id")
         return "\n".join(f"#{task_id} [{status}] {title}" for task_id, title, status in rows) or "none"
+

@@ -334,14 +334,18 @@ def build_context(
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
     confirmed_names: bool = False,
+    cache_first: bool = False,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
-    lines = [f"{'User asks' if guide else 'Task'}: {task}"]
+    request = [f"{'User asks' if guide else 'Task'}: {task}"]
     if transcript:
-        lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
+        request.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":
-        lines.append("Tasks:\n" + tasks_summary)
+        request.append("Tasks:\n" + tasks_summary)
+    # Retain all fields, but keep the mutable utterance after invariant context
+    # for Glimmer's native shared-prefix cache.
+    lines = [] if cache_first else request
     if notes:
         lines.append("Notes: " + " | ".join(notes[-5:]))
     if app_notes:
@@ -358,7 +362,8 @@ def build_context(
     if d is not None:
         unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
-    screen += f", captured at t={frame.t:.2f}s"
+    if not cache_first:
+        screen += f", captured at t={frame.t:.2f}s"
     if grid:
         screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
@@ -392,5 +397,9 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
         )
+    if cache_first:
+        lines.extend(request)
+        lines.append(f"Screenshot captured at t={frame.t:.2f}s")
     lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
     return "\n".join(lines)
+

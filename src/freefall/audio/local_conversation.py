@@ -73,11 +73,13 @@ async def normalize_transcript(cfg, primary, secondary):
 
 
 class LocalConversation:
-    def __init__(self, stt, cfg, partial, completed, error, *, detect_turns=True):
+    def __init__(self, stt, cfg, partial, completed, error, *, detect_turns=True, started=None, ended=None):
         self.stt = stt
         self.partial = partial
         self.completed = completed
         self.error = error
+        self.started = started
+        self.ended = ended
         self.interval = cfg.partial_every_s
         self.url = cfg.local_voice_stream_url
         self.cfg = cfg
@@ -118,6 +120,8 @@ class LocalConversation:
             return
         for event in self.vad.feed(pcm):
             if event.kind == "start":
+                if self.started is not None:
+                    self.started()
                 self.speaking = True
                 self.last = event.t
                 self.sent = 0
@@ -132,6 +136,8 @@ class LocalConversation:
                     self.last = event.t
                     self.preview = asyncio.create_task(self._batch(event.pcm))
             elif event.kind == "end":
+                if self.ended is not None:
+                    self.ended()
                 self.speaking = False
                 if self.queue is not None:
                     self._suffix(event.pcm)
@@ -304,3 +310,4 @@ class LocalConversation:
         self.preview = None
         if self.final is not current:
             self.final = None
+

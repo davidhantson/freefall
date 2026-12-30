@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+from contextlib import aclosing
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -74,6 +75,7 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
         self.planner_idle_effort = "low" if is_glimmer(model) else "none"
+        self.prepared = None  # one committed voice turn may adopt its provisional stream
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -94,6 +96,27 @@ class OpenAICompatibleProvider:
         # Do not change Ollama or the hosted subclasses with different APIs.
         return self.vendor == "openai-compatible" and not self.think_off
 
+    @property
+    def supports_anticipation(self) -> bool:
+        return self.supports_planner_effort and is_glimmer(self.model)
+
+    def request_payload(self, messages, images, *, max_tokens=800, reasoning_effort=None):
+        payload = self.payload(messages, images, max_tokens)
+        if reasoning_effort is not None and self.supports_planner_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        if is_glimmer(self.model) and payload.get("reasoning_effort") == "none":
+            payload["reasoning_effort"] = "low"
+        if self.supports_anticipation:
+            # Native llama-server reuses the longest matching prompt prefix.
+            # Do not pin a slot or reserve GPU memory from unrelated clients.
+            payload["cache_prompt"] = True
+        return payload
+
+    async def discard_prepared(self):
+        prepared, self.prepared = self.prepared, None
+        if prepared is not None:
+            await prepared.close()
+
     async def stream(
         self,
         messages: list[Message],
@@ -103,43 +126,57 @@ class OpenAICompatibleProvider:
         max_tokens: int = 800,
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[str]:
+        payload = self.request_payload(messages, images, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
+        prepared, self.prepared = self.prepared, None
+        if prepared is not None:
+            if prepared.usable and prepared.payload == payload:
+                self.timing = prepared.timing
+                prepared.report("adopted", prepared)
+                async with aclosing(prepared.consume()) as stream:
+                    async for part in stream:
+                        yield part
+                return
+            prepared.report("rejected", prepared)
+            await prepared.close()
+        self.timing = StreamTiming()
+        async with aclosing(self.stream_payload(payload, self.timing)) as stream:
+            async for part in stream:
+                yield part
+
+    async def stream_payload(self, payload, timing) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
-        payload = self.payload(messages, images, max_tokens)
-        if reasoning_effort is not None and self.supports_planner_effort:
-            payload["reasoning_effort"] = reasoning_effort
-        if is_glimmer(self.model) and payload.get("reasoning_effort") == "none":
-            payload["reasoning_effort"] = "low"
-        async for ev in sse_json(
+        stream = sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
             payload=payload,
-            timing=self.timing,
+            timing=timing,
             base_url=self.base_url,
             model_spec=self.name,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
-            for choice in ev.get("choices") or []:
-                delta = choice.get("delta") or {}
-                if delta.get("reasoning_content") or delta.get("reasoning"):
-                    self.timing.mark_reasoning()
-                text = delta.get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
-                self.timing.cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-                self.timing.reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
-        self.timing.mark_done()
+        )
+        async with aclosing(stream):
+            async for ev in stream:
+                if "error" in ev:
+                    err = ev["error"]
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                for choice in ev.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    if delta.get("reasoning_content") or delta.get("reasoning"):
+                        timing.mark_reasoning()
+                    text = delta.get("content")
+                    if text:
+                        timing.mark_token()
+                        yield text
+                    if choice.get("finish_reason") == "length":
+                        timing.truncated = True
+                usage = ev.get("usage")
+                if usage:
+                    timing.input_tokens = usage.get("prompt_tokens")
+                    timing.output_tokens = usage.get("completion_tokens")
+                    timing.cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                    timing.reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        timing.mark_done()
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:
@@ -165,3 +202,4 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
         think_off=think_off,
         reasoning_effort=config.reasoning_effort,
     )
+

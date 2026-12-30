@@ -44,6 +44,8 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import _http, get_provider
+from ..providers.anticipation import VoiceAnticipation
+from ..providers.openai_compatible import is_glimmer
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
@@ -381,6 +383,9 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        self.voice_anticipation = None
+        self.voice_reservation = None
+        self.voice_committed = None
         # Set when the speech setting itself cannot work (Session.speech): the
         # same reason is reported for every recording instead of rebuilding it.
         self.speech_error: SpeechSetting | None = None
@@ -675,6 +680,7 @@ class Session:
                 return
             if not self.audio:
                 self.warm_connections()  # the first audio of a request: the user is talking
+                self.begin_voice_anticipation()
             self.audio.extend(payload)
             self.feed_early(payload)
             return
@@ -737,6 +743,8 @@ class Session:
     def drop_audio(self):
         """Discard the push to talk recording so far, and its early transcription."""
         self.audio.clear()
+        if self.voice_anticipation is not None:
+            self.voice_anticipation.cancel()
         if self.early is not None:
             self.early.cancel()
             self.early = None
@@ -776,8 +784,82 @@ class Session:
                 history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
         return {"memory": self.voice_memory, "history": history}
 
+    def begin_voice_anticipation(self):
+        # Only the configured local Glimmer lane; never send partial speech
+        # to another provider or create a speculative computer task.
+        vendor, model = split_spec(self.cfg.provider)
+        if (vendor != "openai-compatible" or not is_glimmer(model)
+                or not self.cfg.stt.startswith("open-webui:")
+                or self.closing or self.turn_busy() or self.live is not None
+                or self.guard_tripped() or self.frame_hold() is not None):
+            return
+        if self.transcription is not None and not self.transcription.done():
+            return  # the previous PTT turn is still being finalized
+        previous = self.voice_anticipation
+        if previous is not None and not previous.closed:
+            return
+        reserved = self.tasks.reserve_voice_id()
+        began = time.monotonic()
+
+        async def build(text):
+            if previous is not None:
+                await previous.close()
+            if self.closing or self.turn_busy() or self.guard_tripped() or self.frame_hold() is not None:
+                return None
+            b = self.brain(planning=True, preview=True)
+            if not getattr(b.provider, "supports_anticipation", False):
+                return None
+            summary = self.tasks.voice_summary(text, reserved)
+            payload = await b.preview_planner_request(text, summary)
+            if payload is not None and not self.guard_tripped() and self.frame_hold() is None:
+                return b.provider, payload
+            return None
+
+        def report(stage, prepared):
+            if self.telemetry:
+                t = prepared.timing
+                def mark_ms(mark):
+                    return round((mark - began) * 1000, 1) if mark is not None else None
+                self.telemetry.event(
+                    "voice_anticipation", stage=stage, warm=prepared.warm,
+                    cancelled=prepared.cancelled, failed=prepared.error is not None,
+                    request_ms=mark_ms(t.request_start), first_reasoning_ms=mark_ms(t.first_reasoning_at),
+                    first_token_ms=mark_ms(t.first_token_at), done_ms=mark_ms(t.done_at),
+                    input_tokens=t.input_tokens, cached_tokens=t.cached_tokens, output_tokens=t.output_tokens,
+                )
+
+        self.voice_reservation = reserved
+        self.voice_anticipation = VoiceAnticipation(build, report)
+        self.voice_mark("started")
+        self.voice_anticipation.offer("")
+
+    def voice_mark(self, stage):
+        if self.voice_anticipation is not None and self.telemetry:
+            self.telemetry.event("voice_input", stage=stage)
+
+    def voice_hypothesis(self, text):
+        if self.voice_anticipation is None and (self.early is not None or self.local_voice is not None):
+            self.begin_voice_anticipation()
+        if self.voice_anticipation is not None and not self.voice_anticipation.closed:
+            text = clean_transcript(text)
+            if text:
+                if not self.voice_anticipation.latest:
+                    self.voice_mark("first_partial")
+                self.voice_anticipation.offer(text)
+
+    async def finish_anticipation(self, final=None):
+        anticipation, self.voice_anticipation = self.voice_anticipation, None
+        reserved, self.voice_reservation = self.voice_reservation, None
+        if anticipation is None:
+            return None, None
+        if final is not None and not anticipation.closed:
+            return await anticipation.take(final), reserved
+        await anticipation.close()
+        return None, None
+
     async def ptt_preview(self, text):
         if isinstance(self.early, PushToTalk) and text:
+            self.voice_hypothesis(text)
             await self.emit("live.transcript", role="user", text=text, final=False)
 
     def feed_early(self, payload):
@@ -789,7 +871,11 @@ class Session:
             except SpeechSetting:
                 return  # Surface configuration errors on release.
             stt.context = self.voice_context
-            self.early = PushToTalk(stt, self.ptt_preview)
+            async def preview(text):
+                if self.early is early:
+                    await self.ptt_preview(text)
+            early = PushToTalk(stt, preview)
+            self.early = early
         if self.early is None:
             try:
                 if self.cfg.local_voice_normalize or not early_enabled(self.cfg):
@@ -828,9 +914,10 @@ class Session:
         await self.listen(b"", transcript=text)
 
     async def listen(self, pcm, early=None, transcript: str | None = None, *, local_request=False):
-        if local_request and (self.turn_busy() or self.local_voice is None):
-            return
+        anticipation = self.voice_anticipation
         try:
+            if local_request and (self.turn_busy() or self.local_voice is None):
+                return
             failure = None
             text = transcript
             if text is None and early is not None:
@@ -865,6 +952,7 @@ class Session:
                 return
             if local_request and (self.turn_busy() or self.local_voice is None):
                 return
+            self.voice_mark("final_transcript")
             await self.emit("live.transcript", role="user", text=text, final=True)
             failure = "Speech recognized. Task did not start."
             if local_request and (self.turn_busy() or self.local_voice is None):
@@ -876,7 +964,10 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                if self.voice_anticipation is not None:
+                    await self.start(text, user=True, voice=True)
+                else:
+                    await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -924,6 +1015,9 @@ class Session:
                 f"{type(exc).__name__}: {exc}"[:300],
                 fallback=not local_request and failure is None and not self.cfg.stt.startswith("open-webui:"),
             )
+        finally:
+            if self.voice_anticipation is anticipation:
+                await self.finish_anticipation()
 
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
@@ -998,6 +1092,7 @@ class Session:
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
+                self.voice_mark("speech_end")
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
@@ -1203,7 +1298,7 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(self, provider=None, decider=None, planning=False, model=None, *, preview=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
@@ -1259,7 +1354,8 @@ class Session:
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
-            self.draw_notes = []
+            if not preview:
+                self.draw_notes = []
         # ax_focus (app text: a name and dialog text) is for the safety gate
         # only; the planner sees the app through the screenshot and the
         # element table. drive_consent is not the planner's business either.
@@ -1324,7 +1420,7 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, carry=None):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, carry=None, *, voice=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not.
@@ -1338,6 +1434,8 @@ class Session:
         delegation and MCP clients are still refused (they watch or poll the
         task they asked for), and so are instant commands and routines (they
         run as themselves, now or never)."""
+        if not voice:
+            await self.finish_anticipation()
         if (
             user
             and key is None
@@ -1346,11 +1444,13 @@ class Session:
             and not (self.stopping or self.acting)
             and self.plain_request(text, provider)
         ):
+            await self.finish_anticipation()
             return await self.queue_next(text, mode, provider, decider, user)
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
         if key is None and (listed := queue.split(text)) is not None:
+            await self.finish_anticipation()
             return await self.start_list(listed, mode, provider, decider, user)
         self.validate_mode(mode or self.mode)
         routine = None
@@ -1375,6 +1475,7 @@ class Session:
                 if intent.kind == "type":
                     # "type hunter2": the task title holds the value; it is stored as its length.
                     remember_typed(intent.text)
+                await self.finish_anticipation()
                 result = self.start_instant(text, intent, mode, decider, user=user)
                 if self.local_voice is not None:
                     await self.local_voice.close()
@@ -1393,7 +1494,25 @@ class Session:
             raise
         if carry is not None:
             b.carry_sends(carry)
-        t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        # No model result can enter the normal planner until STT is final.
+        prepared, reserved = await self.finish_anticipation(
+            text if voice and not routine and not key and getattr(b.provider, "supports_anticipation", False) else None
+        )
+        self.voice_committed = prepared
+        try:
+            if key:
+                t = self.tasks.activate(key)
+            elif reserved is not None:
+                t = self.tasks.add(text, activate=True, reserved_voice_id=reserved)
+            else:
+                t = self.tasks.add(text, activate=True)
+            if prepared is not None:
+                b.provider.prepared = prepared
+        except BaseException:
+            if prepared is not None:
+                await prepared.close()
+            self.voice_committed = None
+            raise
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         if user:
@@ -1586,6 +1705,8 @@ class Session:
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
+        if self.voice_anticipation is not None:
+            self.voice_anticipation.cancel()
         if self.frames_held is None:
             self._frame_generation += 1
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
@@ -1731,6 +1852,10 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        finally:
+            prepared, self.voice_committed = self.voice_committed, None
+            if prepared is not None:
+                await prepared.close()
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
@@ -1918,13 +2043,15 @@ class Session:
             self.local_voice = LocalConversation(
                 stt, self.cfg, self.local_voice_partial,
                 lambda pcm, text=None: self.listen(pcm, transcript=text, local_request=True),
-                self.local_voice_error,
+                self.local_voice_error, started=self.begin_voice_anticipation,
+                ended=lambda: self.voice_mark("speech_end"),
             )
         except (ValueError, RuntimeError) as exc:
             await self.emit("live.state", on=False, provider="local-voice", error=str(exc))
             return
         self.drop_audio()
         self.audio_overflow = False
+        self.begin_voice_anticipation()
         await self.emit("live.state", on=True, provider="local-voice", audio_rate=24000)
         if not self.turn_busy():
             await self.label("Listening")
@@ -1934,9 +2061,11 @@ class Session:
             return
         text = clean_transcript(text)
         if text:
+            self.voice_hypothesis(text)
             await self.emit("live.transcript", role="user", text=text, final=False)
 
     async def local_voice_error(self, message):
+        await self.finish_anticipation()
         if not self.turn_busy() and self.local_voice is not None:
             await self.emit("error", code="audio", message=message)
 
@@ -2030,6 +2159,7 @@ class Session:
 
     async def live_stop(self, notify=True, *, disconnected=False, reason: str | None = None):
         voice, self.local_voice = self.local_voice, None
+        await self.finish_anticipation()
         if voice is not None:
             await voice.close()
             if notify:
@@ -2187,6 +2317,12 @@ class Session:
             cancelled = [job for job in jobs if not job.done()]
             for job in cancelled:
                 job.cancel()
+            prepared, self.voice_committed = self.voice_committed, None
+            if prepared is not None:
+                prepared.cancel()
+            await self.finish_anticipation()
+            if prepared is not None:
+                await prepared.close()
             if self.local_voice is not None:
                 await self.local_voice.close()
             # Cancel all before waiting so the planner cannot send another
@@ -2349,3 +2485,4 @@ class Session:
                 return [asdict(a) for a in answers]
             case _:
                 raise ValueError("unknown operation")
+
