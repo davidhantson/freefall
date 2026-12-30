@@ -191,14 +191,10 @@ struct SettingsView: View {
             if state.provider == "Ebi" {
                 TextField("Inference URL (…/v1)", text: $state.ebiPlannerURL)
                     .onSubmit { state.brainSettingsChanged() }
-                TextField("NeLF URL (…/v1)", text: $state.ebiFinalSTTURL)
-                    .onSubmit { state.brainSettingsChanged() }
-                TextField("Nemotron WebSocket URL", text: $state.ebiStreamURL)
-                    .onSubmit { state.brainSettingsChanged() }
-                TextField("Voice vocabulary (optional)", text: $state.ebiHotwords)
+                TextField("Open WebUI URL (https://…)", text: $state.ebiWebUIURL)
                     .onSubmit { state.brainSettingsChanged() }
                 Button("Apply Ebi settings") { state.brainSettingsChanged() }
-                Text("Saved on this Mac. Ebi uses your trusted local network (HTTP/WS supported), NeLF and Nemotron, Silero and Smart Turn, and high initial planning. Set service credentials in API keys below.")
+                Text("Use the Open WebUI site address and your own OPEN_WEBUI_API_KEY below. Voice uses shared Whisper and VoiceIO. Memory allows recent conversation and authorized vocabulary. Silero and Smart Turn run on this Mac.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             ModelPicksNote(provider: state.provider, model: state.model)
@@ -389,7 +385,7 @@ struct SettingsView: View {
             }
             if state.provider == "Ebi" {
                 Section(header: FormHeader("Speech to text")) {
-                    LabeledContent("Recognition") { Text("Nemotron + NeLF") }
+                    LabeledContent("Recognition") { Text("Whisper Turbo + VoiceIO") }
                     LabeledContent("Endpoint detection") { Text("Silero + Smart Turn") }
                     LabeledContent("Language") { Text("Automatic") }
                     LabeledContent("Transcript restoration") { Text("Glimmer") }

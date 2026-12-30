@@ -14,6 +14,7 @@ from array import array
 import sys
 import logging
 
+from .open_webui import OpenWebUISpeech
 from .vad import EnergyVAD
 from .utterance import clean_transcript
 
@@ -84,7 +85,10 @@ class LocalConversation:
         self.language = getattr(cfg, 'stt_language', '') or 'auto'
         self.hotwords = getattr(cfg, 'local_voice_hotwords', '')
         self.key = os.environ.get("FREEFALL_LOCAL_VOICE_STREAM_API_KEY")
-        if self.url:
+        if isinstance(stt, OpenWebUISpeech):
+            self.url = stt.url
+            self.normalize = False  # The authenticated Voice provider owns restoration.
+        elif self.url:
             from ..config import check_base_url
 
             parts = urlsplit(self.url)
@@ -165,6 +169,8 @@ class LocalConversation:
             pass
 
     async def _stream(self, queue):
+        if isinstance(self.stt, OpenWebUISpeech):
+            return await self.stt.stream(queue, self.partial)
         from websockets.asyncio.client import connect
 
         try:
@@ -257,7 +263,14 @@ class LocalConversation:
             queue.put_nowait(pcm16_16k(pcm))
             queue.put_nowait(None)
             preview = asyncio.create_task(self._stream(queue))
-        # Final NeLF and native Nemotron commit run concurrently.
+        if isinstance(self.stt, OpenWebUISpeech):
+            try:
+                return await preview
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                raise RuntimeError("Voice failed, command not sent") from exc
+        # Legacy two-engine configuration, never used by Ebi.
         primary, secondary = await asyncio.gather(self.stt.transcribe(pcm, RATE), preview,
                                                   return_exceptions=True)
         primary_failed = isinstance(primary, BaseException)

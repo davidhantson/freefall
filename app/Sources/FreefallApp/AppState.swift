@@ -269,9 +269,7 @@ final class AppState: ObservableObject {
     var openUpdate: () -> Void = {}
     /// "Voice stays on this Mac": speech-to-text on a local Whisper server (README: Voice that stays on your Mac).
     @Published var ebiPlannerURL: String { didSet { defaults.set(ebiPlannerURL, forKey: "ebiPlannerURL") } }
-    @Published var ebiFinalSTTURL: String { didSet { defaults.set(ebiFinalSTTURL, forKey: "ebiFinalSTTURL") } }
-    @Published var ebiStreamURL: String { didSet { defaults.set(ebiStreamURL, forKey: "ebiStreamURL") } }
-    @Published var ebiHotwords: String { didSet { defaults.set(ebiHotwords, forKey: "ebiHotwords") } }
+    @Published var ebiWebUIURL: String { didSet { defaults.set(ebiWebUIURL, forKey: "ebiWebUIURL") } }
     @Published var voiceLocal: Bool { didSet { defaults.set(voiceLocal, forKey: "voiceLocal") } }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
@@ -550,9 +548,7 @@ final class AppState: ObservableObject {
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         ebiPlannerURL = d.string(forKey: "ebiPlannerURL") ?? ""
-        ebiFinalSTTURL = d.string(forKey: "ebiFinalSTTURL") ?? ""
-        ebiStreamURL = d.string(forKey: "ebiStreamURL") ?? ""
-        ebiHotwords = d.string(forKey: "ebiHotwords") ?? ""
+        ebiWebUIURL = d.string(forKey: "ebiWebUIURL") ?? ""
         voiceLocal = d.bool(forKey: "voiceLocal")
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
@@ -598,15 +594,14 @@ final class AppState: ObservableObject {
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
     var brainArguments: [String] {
-        if provider == "Ebi" { return [] } // Ebi uses NeLF, not the on-Mac Whisper picker.
+        if provider == "Ebi" { return [] } // Ebi uses Open WebUI, not the on-Mac Whisper picker.
         return BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
     }
     var ebiEnvironment: [String: String] {
         guard provider == "Ebi", !firstLook else { return [:] }
         let directory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Freefall/turn-detection").path
-        return BrainLaunch.EbiSettings(plannerURL: ebiPlannerURL, finalSTTURL: ebiFinalSTTURL,
-                                       streamURL: ebiStreamURL, hotwords: ebiHotwords)
+        return BrainLaunch.EbiSettings(plannerURL: ebiPlannerURL, webUIURL: ebiWebUIURL)
             .environment(turnModelDirectory: directory)
     }
     var effectiveBrainEnvironment: [String: String] {
@@ -650,7 +645,7 @@ final class AppState: ObservableObject {
                               openAIKey: (provider != "Ebi" || (speechSettings.enabled && speechSettings.engine == .openai))
                                   && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
-                              brainSpecs: brainReportsSpecs + (provider == "Ebi" ? [providerSpec, "nelf", "nemotron"] : []),
+                              brainSpecs: brainReportsSpecs + (provider == "Ebi" ? [providerSpec, "open-webui"] : []),
                               baseURL: { self.brainBaseURL(vendor: $0) })
     }
 
@@ -685,7 +680,6 @@ final class AppState: ObservableObject {
     /// its config file); nil for the company's own API. The onboarding key
     /// check sends the key there, as the brain will.
     func brainBaseURL(vendor: String) -> String? {
-        if provider == "Ebi", vendor == "nemotron", !ebiStreamURL.isEmpty { return ebiStreamURL }
         return Disclosure.baseURL(vendor: vendor, env: effectiveBrainEnvironment, configText: brainConfigText)
     }
 
@@ -1691,7 +1685,7 @@ final class AppState: ObservableObject {
 
     func sendMemory() {
         guard status == .connected else { return }
-        session?.setMemory(memoryContext)
+        session?.setMemory(memoryContext, enabled: provider == "Ebi" ? companion.memoryEnabled : nil)
     }
 
     func clearMemory() {

@@ -56,25 +56,13 @@ def configure(domain: str, home: Path, env: dict[str, str]) -> None:
         configured = bases.get(vendor) if isinstance(bases, dict) else None
         return str(env.get(name) or configured or "")
 
-    stt_spec = str(env.get("FREEFALL_STT") or config.get("stt") or "")
-    old_stt_vendor, _, old_stt_model = stt_spec.partition(":")
-    old_nelf = endpoint(old_stt_vendor) if "nelf" in old_stt_model.lower() and old_stt_vendor == "openai" else ""
     endpoints = (
         ("ebiPlannerURL", endpoint("openai-compatible"), {"http", "https"}),
-        ("ebiFinalSTTURL", endpoint("nelf") or old_nelf, {"http", "https"}),
-        (
-            "ebiStreamURL",
-            str(env.get("FREEFALL_LOCAL_VOICE_STREAM_URL") or config.get("local_voice_stream_url") or ""),
-            {"ws", "wss"},
-        ),
+        ("ebiWebUIURL", endpoint("open-webui"), {"https"}),
     )
     for key, value, schemes in endpoints:
         if not read(key) and valid_endpoint(value, schemes):
             write(key, value)
-    if not read("ebiHotwords"):
-        hotwords = str(env.get("FREEFALL_LOCAL_VOICE_HOTWORDS") or config.get("local_voice_hotwords") or "")
-        if hotwords:
-            write("ebiHotwords", hotwords)
     if read("ebiInstallationConfigured") != "1":
         if read("provider") != "Ebi":
             write("provider", "Ebi")

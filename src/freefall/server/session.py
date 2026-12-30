@@ -22,6 +22,7 @@ from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.local_conversation import LocalConversation
+from ..audio.open_webui import OpenWebUISpeech, PushToTalk
 from ..audio.stt import (
     AudioTooLong,
     LocalURLError,
@@ -451,6 +452,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self.voice_memory = False
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -763,7 +765,31 @@ class Session:
             self.speech_error = SpeechSetting(SETTING_SHORT, setting_detail(str(exc), raw_url), key)
         raise self.speech_error
 
+    def voice_context(self):
+        history = []
+        if self.voice_memory:
+            if self.mode == "guide":
+                pairs = self.guide_history
+            else:
+                pairs = [(q, a) for q, a, user in self.history if user]
+            for question, answer in pairs[-6:]:
+                history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
+        return {"memory": self.voice_memory, "history": history}
+
+    async def ptt_preview(self, text):
+        if isinstance(self.early, PushToTalk) and text:
+            await self.emit("live.transcript", role="user", text=text, final=False)
+
     def feed_early(self, payload):
+        if self.cfg.stt.startswith("open-webui:") and self.early is None:
+            if not heard_speech(payload, 24000):
+                return
+            try:
+                stt = self.speech()
+            except SpeechSetting:
+                return  # Surface configuration errors on release.
+            stt.context = self.voice_context
+            self.early = PushToTalk(stt, self.ptt_preview)
         if self.early is None:
             try:
                 if self.cfg.local_voice_normalize or not early_enabled(self.cfg):
@@ -811,12 +837,16 @@ class Session:
                 # Started in the pause before release; None when they spoke
                 # again after it, or it failed: then transcribe it all.
                 text = await early.take()
-                if text is not None and self.telemetry:
+                if text is not None and self.telemetry and not isinstance(early, PushToTalk):
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 if heard_speech(pcm, 24000):
-                    if self.cfg.local_voice_normalize and not local_request:
+                    if self.cfg.stt.startswith("open-webui:"):
+                        stt = self.speech()
+                        stt.context = self.voice_context
+                        text = await stt.transcribe(pcm, 24000)
+                    elif self.cfg.local_voice_normalize and not local_request:
                         # Explicit PTT shares the two final recognizers and restoration.
                         voice = LocalConversation(make_stt(self.cfg.stt, self.cfg), self.cfg,
                                                   self.local_voice_partial, self.local_voice_partial,
@@ -881,7 +911,8 @@ class Session:
             # own on-device speech (speech_fallback), as for any refused setting.
             await self.audio_error(exc.short, exc.detail, fallback=True)
         except LocalSpeechError as exc:
-            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=not local_request)
+            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail,
+                                   fallback=not local_request and not self.cfg.stt.startswith("open-webui:"))
         except MissingKey as exc:
             # Speech was recognized; the model has no key. Same code and words
             # as a typed request, so the app can send the user to Settings.
@@ -891,7 +922,7 @@ class Session:
             await self.audio_error(
                 failure or _transcription_error(self.cfg.stt, exc),
                 f"{type(exc).__name__}: {exc}"[:300],
-                fallback=not local_request and failure is None,  # only for push to talk
+                fallback=not local_request and failure is None and not self.cfg.stt.startswith("open-webui:"),
             )
 
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
@@ -1039,6 +1070,7 @@ class Session:
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
                 self.memory = text.strip()
+                self.voice_memory = d.get("enabled", bool(self.memory)) is True
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
                 # The app syncs memory only after it accepted session.created's
@@ -1881,6 +1913,8 @@ class Session:
             await self.live_stop(notify=False)
         try:
             stt = make_stt(self.cfg.stt, self.cfg)
+            if isinstance(stt, OpenWebUISpeech):
+                stt.context = self.voice_context
             self.local_voice = LocalConversation(
                 stt, self.cfg, self.local_voice_partial,
                 lambda pcm, text=None: self.listen(pcm, transcript=text, local_request=True),

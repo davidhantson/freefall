@@ -6,22 +6,21 @@ import Testing
     static let fake = "sk-or-v1-" + String(repeating: "x", count: 16)  // synthetic, built at runtime
     @Test func ebiSettingsArePersistentLaunchInputs() {
         let config = BrainLaunch.EbiSettings(plannerURL: "http://model.test/v1",
-                                             finalSTTURL: "http://stt.test/v1",
-                                             streamURL: "ws://asr.test/realtime")
+                                             webUIURL: "https://voice.test")
         let env = config.environment(turnModelDirectory: "/models")
         #expect(BrainLaunch.spec(provider: "Ebi", model: "") == "openai-compatible:muse-glimmer-1.5-30b")
         #expect(env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] == "http://model.test/v1")
-        #expect(env["FREEFALL_NELF_BASE_URL"] == "http://stt.test/v1")
-        #expect(env["FREEFALL_LOCAL_VOICE_STREAM_URL"] == "ws://asr.test/realtime")
-        #expect(env["FREEFALL_STT"] == "nelf:nelfproject/NeLF_S2T_Pytorch")
-        #expect(env["FREEFALL_LOCAL_VOICE_NORMALIZE"] == "1")
+        #expect(env["FREEFALL_OPEN_WEBUI_BASE_URL"] == "https://voice.test")
+        #expect(env["FREEFALL_NELF_BASE_URL"] == nil)
+        #expect(env["FREEFALL_STT"] == "open-webui:whisper-large-v3-turbo")
+        #expect(env["FREEFALL_LOCAL_VOICE_NORMALIZE"] == "0")
         #expect(env["FREEFALL_STT_LANGUAGE"] == "auto")
         #expect(env["FREEFALL_AX_FAST_PATH"] == "1")
         #expect(env["FREEFALL_PLANNER_PROFILE"] == "high")
         #expect(env["FREEFALL_LOCAL_VOICE_TURN_MODEL_DIR"] == "/models")
         #expect(!env.keys.contains { $0.hasSuffix("_API_KEY") })
         #expect(BrainLaunch.brainKeyAccounts(provider: "Ebi", liveProvider: "gemini-live:example") ==
-                ["OPENAI_COMPATIBLE_API_KEY", "NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"])
+                ["OPENAI_COMPATIBLE_API_KEY", "OPEN_WEBUI_API_KEY"])
         #expect(!BrainLaunch.brainKeyAccounts(provider: "Local", liveProvider: "").contains("NELF_API_KEY"))
     }
 

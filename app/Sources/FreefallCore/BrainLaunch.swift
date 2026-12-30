@@ -63,7 +63,7 @@ public enum BrainLaunch {
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
     public static var keyAccounts: [String] {
-        providers.compactMap(\.keyAccount) + ["NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"]
+        providers.compactMap(\.keyAccount) + ["OPEN_WEBUI_API_KEY"]
     }
 
     /// The accounts handed to the brain the app starts: the selected
@@ -73,7 +73,7 @@ public enum BrainLaunch {
     /// in the Keychain.
     public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
         if name == "Ebi" {
-            return ["OPENAI_COMPATIBLE_API_KEY", "NELF_API_KEY", "FREEFALL_LOCAL_VOICE_STREAM_API_KEY"]
+            return ["OPENAI_COMPATIBLE_API_KEY", "OPEN_WEBUI_API_KEY"]
         }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
@@ -90,14 +90,10 @@ public enum BrainLaunch {
     /// brain it owns; the user's shell is not part of the launch contract.
     public struct EbiSettings: Equatable, Sendable {
         public var plannerURL: String
-        public var finalSTTURL: String
-        public var streamURL: String
-        public var hotwords: String
-        public init(plannerURL: String = "", finalSTTURL: String = "", streamURL: String = "", hotwords: String = "") {
+        public var webUIURL: String
+        public init(plannerURL: String = "", webUIURL: String = "") {
             self.plannerURL = plannerURL
-            self.finalSTTURL = finalSTTURL
-            self.streamURL = streamURL
-            self.hotwords = hotwords
+            self.webUIURL = webUIURL
         }
 
         public func environment(turnModelDirectory: String) -> [String: String] {
@@ -107,18 +103,14 @@ public enum BrainLaunch {
                 "FREEFALL_COORDINATE_SPACE": "norm1000",
                 "FREEFALL_AX_FAST_PATH": "1",
                 "FREEFALL_LOCAL_VOICE_ENABLED": "1",
-                "FREEFALL_LOCAL_VOICE_NORMALIZE": "1",
+                "FREEFALL_LOCAL_VOICE_NORMALIZE": "0",
                 "FREEFALL_LOCAL_VOICE_TURN_MODEL_DIR": turnModelDirectory,
-                "FREEFALL_STT": "nelf:nelfproject/NeLF_S2T_Pytorch",
+                "FREEFALL_STT": "open-webui:whisper-large-v3-turbo",
                 "FREEFALL_STT_LANGUAGE": "auto",
                 "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
             ]
             if !plannerURL.isEmpty { out["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = plannerURL }
-            if !finalSTTURL.isEmpty {
-                out["FREEFALL_NELF_BASE_URL"] = finalSTTURL
-            }
-            if !streamURL.isEmpty { out["FREEFALL_LOCAL_VOICE_STREAM_URL"] = streamURL }
-            if !hotwords.isEmpty { out["FREEFALL_LOCAL_VOICE_HOTWORDS"] = hotwords }
+            if !webUIURL.isEmpty { out["FREEFALL_OPEN_WEBUI_BASE_URL"] = webUIURL }
             return out
         }
     }

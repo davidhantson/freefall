@@ -466,6 +466,10 @@ def voice_stays_local(config: Config) -> bool:
 def make_stt(spec: str, config: Config) -> STT:
     vendor, model = split_spec(spec)
     language = getattr(config, "stt_language", "")
+    if vendor == "open-webui":
+        from .open_webui import OpenWebUISpeech
+
+        return OpenWebUISpeech(config, model)
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == "off":
