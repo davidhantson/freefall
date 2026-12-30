@@ -2184,7 +2184,9 @@ final class AppState: ObservableObject {
 
     func sendMemory() {
         guard status == .connected else { return }
-        session?.setMemory(memoryContext, enabled: usesLocalVoice ? companion.memoryEnabled : nil)
+        let learn = companion.memoryEnabled && remoteBrain == nil && forcedMode == nil
+        session?.setMemory(memoryContext, enabled: usesLocalVoice ? companion.memoryEnabled : nil,
+                           experiences: learn ? (memory.contents.experiences ?? []) : nil)
     }
 
     func clearMemory() {
@@ -2203,6 +2205,11 @@ final class AppState: ObservableObject {
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
+        }
+        if companion.memoryEnabled, remoteBrain == nil, forcedMode == nil, t.startedByUser,
+           t.state == "done" || t.state == "stopped", let experience = t.experience {
+            memory.record(experience, for: t.title)
+            sendMemory()
         }
         saveHistory()
         demoProgress(t)

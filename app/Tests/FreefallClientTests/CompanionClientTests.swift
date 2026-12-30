@@ -247,6 +247,41 @@ final class FakeInputs: AudioInputListing {
         #expect(!MemoryPolicy.remembers(replayed, memoryOn: true, firstRun: false))
     }
 
+    @Test func controlMemorySurvivesRestartAndClearsWithTasks() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MemoryStore(directory: directory)
+        let event = """
+        {"task_id":7,"state":"done","title":"Nieuwe chat","origin":"user",
+         "experience":{"app":"Edge","terms":"chat nieuwe","verified":true,
+         "steps":[{"role":"AXButton","label":"New chat","changed":true}]}}
+        """
+        let task = try JSONDecoder().decode(TaskUpdated.self, from: Data(event.utf8))
+        let observation = try #require(task.experience)
+        store.record(task: task.title)
+        let text = store.context()
+        let oldMemory = MemoryStore(directory: directory)
+        #expect(oldMemory.contents.experiences == nil)
+        #expect(oldMemory.context() == text)
+        for _ in 0...MemoryStore.maxTasks { oldMemory.record(observation, for: task.title) }
+
+        let reopened = MemoryStore(directory: directory)
+        #expect(reopened.contents.experiences?.count == MemoryStore.maxTasks)
+        #expect(reopened.contents.experiences?.first == observation)
+        #expect(reopened.context() == text)
+        let session = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        session.connection.sentTap = { sent.append($0) }
+        session.setMemory(text, experiences: reopened.contents.experiences)
+        session.setMemory("", enabled: false)
+        #expect(sent.first?.data["experiences"] != nil)
+        #expect(sent.last?.data["experiences"] == nil)
+
+        try reopened.clear()
+        reopened.record(observation, for: task.title)  // late completion after Clear
+        #expect(MemoryStore(directory: directory).contents.isEmpty)
+    }
+
     @Test func memoryGoesToTheBrainAsOneEvent() throws {
         let s = ClientSession(config: SessionConfig())
         var sent: [Envelope] = []

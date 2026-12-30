@@ -509,7 +509,7 @@ struct SettingsView: View {
         Section(header: FormHeader("Memory")) {
             Toggle(isOn: $state.companion.memoryEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Remember my recent tasks and preferences")
+                    Text("Remember recent tasks, preferences and control feedback")
                     Text("Kept only on this Mac in ~/.freefall/memory.json (readable by you alone). A short summary goes to the model you picked with each request, so it plans with your context. Nothing else leaves the Mac.")
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
@@ -519,6 +519,18 @@ struct SettingsView: View {
             } else {
                 ForEach(memoryContents.preferences) { e in
                     LabeledContent("Preference") { Text(e.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
+                }
+                if let experiences = memoryContents.experiences {
+                    ForEach(experiences.indices, id: \.self) { i in
+                        let entry = experiences[i]
+                        LabeledContent(entry.app) {
+                            VStack(alignment: .trailing) {
+                                Text(entry.terms).font(T.callout)
+                                Text(entry.steps.map { $0.label + ($0.changed ? " (changed)" : " (no change)") }
+                                    .joined(separator: ", ")).font(T.callout).foregroundStyle(P.ink2)
+                            }
+                        }
+                    }
                 }
                 ForEach(memoryContents.tasks) { e in
                     LabeledContent("Task") { Text(e.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }

@@ -1033,12 +1033,14 @@ public final class ClientSession {
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
 
     /// Planner context from the local memory ("" clears it on the brain).
-    public func setMemory(_ text: String, enabled: Bool? = nil) {
+    public func setMemory(_ text: String, enabled: Bool? = nil, experiences: [ControlExperience]? = nil) {
         struct MemoryPayload: Encodable {
             let text: String
             let enabled: Bool?
+            let experiences: [ControlExperience]?
         }
-        send(EventType.memorySet, MemoryPayload(text: text.prefixScalars(WireLimits.memoryChars), enabled: enabled))
+        send(EventType.memorySet, MemoryPayload(text: text.prefixScalars(WireLimits.memoryChars),
+                                                enabled: enabled, experiences: experiences))
     }
 
     /// Esc twice and Stop, counted. An Insert waits for focus to go back to

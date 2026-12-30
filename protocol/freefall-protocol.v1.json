@@ -220,12 +220,28 @@
       },
       "examples": [{"routines": []}, {"routines": [{"name": "weekly report", "plan": {"request": "Export this week", "target": "FixtureApp", "steps": [{"action": "press", "role": "AXButton", "label": "Export"}]}}]}]
     },
+    "ControlExperience": {
+      "description": "App-local evidence from one user task. changed is a per-control observation. Only verified denotes a checked task result. No input values, coordinates or executable commands.",
+      "type": "object", "required": ["app", "terms", "steps", "verified"], "additionalProperties": false,
+      "properties": {
+        "app": {"type": "string", "maxLength": 100},
+        "terms": {"type": "string", "maxLength": 200},
+        "verified": {"type": "boolean"},
+        "steps": {"type": "array", "minItems": 1, "maxItems": 12, "items": {
+          "type": "object", "required": ["role", "label", "changed"], "additionalProperties": false,
+          "properties": {
+            "role": {"type": "string"}, "label": {"type": "string", "maxLength": 60}, "changed": {"type": "boolean"}
+          }
+        }}
+      }
+    },
     "MemorySet": {
       "x-events": ["memory.set"], "x-direction": "client-to-brain",
       "description": "The user's local memory (recent tasks, stated preferences) as planner context. The brain keeps it in the session only, adds it to the planner prompt, and leaves it out of run logs. Empty clears it.",
       "type": "object", "required": ["text"], "additionalProperties": false,
       "properties": {
         "text": {"type": "string", "maxLength": 2000},
+        "experiences": {"type": "array", "maxItems": 12, "items": {"$ref": "#/$defs/ControlExperience"}, "description": "Local client opt-in. Empty array starts fresh. Omission disables learning."},
         "enabled": {"type": "boolean", "description": "Ebi voice context setting, independent of whether the current memory text is empty. Omit to use the presence of text."}
       },
       "examples": [{"text": "Stated preferences: I use Arc"}, {"text": ""}, {"text": "", "enabled": true}]
@@ -577,6 +593,7 @@
         "state": {"enum": ["active", "queued", "done", "stopped"]},
         "title": {"type": "string"},
         "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
+        "experience": {"$ref": "#/$defs/ControlExperience"},
         "routine": {"$ref": "#/$defs/RoutinePlan", "description": "A candidate for the user to review and explicitly save, only on successful user tasks."},
         "origin": {"enum": ["user", "model"], "description": "user: typed, spoken or re-activated in the app; model: added by the model, delegated by the Live model or started by an MCP client; re-activation keeps the origin. Memory keeps only user tasks."}
       },

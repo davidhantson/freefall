@@ -677,6 +677,7 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self.voice_memory = False
+        self.experiences = None  # enabled by the local app, separate from speech context
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.typed_tasks = set()  # task ids whose text came from the text box (grounding)
         self.routines = {}  # supplied by this client only, never read from another session
@@ -1560,6 +1561,16 @@ class Session:
                 text = d.get("text")
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
+                self.experiences = None
+                if "experiences" in d and d.get("enabled") is not False:
+                    if not text.strip() or d["experiences"] == []:
+                        self.experiences = []
+                    else:
+                        from ..tasks.learning import valid_history
+
+                        self.experiences = valid_history(d["experiences"])
+                if self.planning and (self.experiences is None or not text.strip()):
+                    self.planning.observation = None  # never undo a clear mid-task
                 self.memory = text.strip()
                 self.voice_memory = d.get("enabled", bool(self.memory)) is True
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
@@ -1671,7 +1682,7 @@ class Session:
             d["outcome"] = None
         return d
 
-    async def publish_tasks(self, completed=None, candidate=None):
+    async def publish_tasks(self, completed=None, candidate=None, experience=None):
         if self.ws is None:
             return
         # One connection per session: send each task once, then only when its
@@ -1685,9 +1696,12 @@ class Session:
             for t in self.tasks.list():
                 version = (self.task_state(t), t.id in self.stopped, t.id in self.user_tasks)
                 routine = t.id == completed and candidate is not None
-                if not routine and self._published_tasks.get(t.id) == version:
+                learned = t.id == completed and experience is not None and self.experiences is not None
+                if not routine and not learned and self._published_tasks.get(t.id) == version:
                     continue
                 data = self.describe(t)
+                if learned and data["origin"] == "user":
+                    data["experience"] = experience
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
@@ -2324,7 +2338,7 @@ class Session:
     async def plan(self, b, t, routine=None, logged=False):
         """`logged`: task_start is already in the run log (an instant open
         that goes on as a planner task, run_instant)."""
-        candidate = None
+        candidate = experience = None
         try:
             if not logged:
                 self._log_task_start(t.id)
@@ -2336,7 +2350,17 @@ class Session:
                 self.planning = b
                 try:
                     if routine is None:
+                        if (
+                            self.experiences is not None
+                            and t.id in self.user_tasks
+                            and not (b.cfg.guide or b.cfg.dry_run)
+                        ):
+                            from ..tasks.learning import Observation
+
+                            b.observation = Observation(t.title)
                         result = await b.run(t.title)
+                        if getattr(b, "observation", None) and b.task == t.title:
+                            experience = b.observation.finish(result, unseen=b._verify_unseen)
                     else:
                         result = await routines.replay(b, routine)
                         if result is None:
@@ -2414,7 +2438,7 @@ class Session:
                 await prepared.close()
         self.tasks.done(t.id)
         self.current = None
-        await self.publish_tasks(t.id, candidate)
+        await self.publish_tasks(t.id, candidate, experience)
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:

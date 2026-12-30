@@ -58,6 +58,7 @@ from ..safety.gate import (
     floor_unasked,
     secure_field,
 )
+from ..tasks import learning
 from ..tasks.routines import Recording
 
 
@@ -1079,6 +1080,7 @@ def task_mode(brain) -> str:
 
 class SessionBrain(Brain):
     recording: Recording | None = None
+    observation: learning.Observation | None = None
     _recoveries = 0
     _refused_line = None  # the last action line, when the client refused it
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
@@ -1360,6 +1362,27 @@ class SessionBrain(Brain):
         click after typing always counts as a possible send here (public
         #3417)."""
         return None
+
+    def planner_parts(self, frame, turn, table, elements_full, *args, **kwargs):
+        # Shared by speculative speech and the committed planner. The run log
+        # reconstructs its hints from self.hints + live_hints, never this list.
+        parts, live, app, edit = super().planner_parts(frame, turn, table, elements_full, *args, **kwargs)
+        history = getattr(self.executor.s, "experiences", None)
+        if history and not (self.cfg.guide or self.cfg.dry_run):
+            if note := learning.hint(history, self.task, self.notes_app(), table):
+                parts["hints"].append(note)
+        return parts, live, app, edit
+
+    async def _read_back(self, cmd, res, verdict):
+        rb = await super()._read_back(cmd, res, verdict)
+        if self.observation is not None:
+            if loop_mod._asks_kind(verdict) or res.unconfirmed or res.unverified:
+                self.observation.discard = True
+            elif rb is not None:
+                hit = self._hit(cmd.args["x"], cmd.args["y"]) if cmd.verb == "click" and "x" in cmd.args else None
+                app = self.table.app if self.table and self.table.app else self.notes_app()
+                self.observation.observe(app, cmd, hit, rb)
+        return rb
 
     def notes_app(self):
         """The target app when the session has one (input goes only there),
@@ -1861,6 +1884,15 @@ class SessionBrain(Brain):
                 # takes the overlay back instead of leaving it on that target.
                 with suppress(Exception):
                     await s.emit("computer.safety.finished", cmd_id=s.cmd_id, withdrawn=True)
+        if self.observation is not None and cmd.verb in MUTATING:
+            if (
+                timing.extra.get("verdict") != "allow"
+                or timing.extra.get("error")
+                or cmd.verb in TEXT_VERBS
+                or cmd.args.get("promoted")
+                or "dictation_id" in cmd.args
+            ):
+                self.observation.discard = True
         timing.extra["cmd_id"] = s.cmd_id
         await self.report(timing)
         if timing.extra.get("repeat_skipped") and self._refused_line == cmd.as_written:
