@@ -36,7 +36,7 @@ class OpenWebUISpeech:
         self.language = cfg.stt_language or "auto"
         self.context = lambda: {"memory": False, "history": []}
 
-    async def stream(self, queue, partial=None, *, measure=False):
+    async def stream(self, queue, partial=None):
         # The decoder has no resume cursor. Keep this turn in RAM only. A
         # disconnected, uncommitted decoder can be replaced while recording.
         # Never submit the same commit twice, even if its response was lost.
@@ -66,12 +66,12 @@ class OpenWebUISpeech:
                 elif event.get("type") == "final" and committed:
                     if not isinstance(event.get("text"), str) or not clean_transcript(event["text"]):
                         raise RuntimeError("No speech heard")
-                    return event if measure else clean_transcript(event["text"])
+                    return clean_transcript(event["text"])
                 else:
                     raise RuntimeError("Unexpected voice response")
 
         async def run(ws):
-            await ws.send(json.dumps(dict(self.context(), language=self.language, measure=measure)))
+            await ws.send(json.dumps(dict(self.context(), language=self.language)))
             ready = json.loads(await ws.recv())
             if ready.get("type") != "session.updated" or not ready.get("model"):
                 raise RuntimeError("Open WebUI did not start transcription")
