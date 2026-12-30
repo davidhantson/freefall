@@ -286,6 +286,9 @@ def match(
             or not _OPEN_NAME.match(name)
             or _ARTICLE.match(name)
             or _TASKY.search(name)
+            # Dutch 'open' shares the English shortcut. Keep negation in
+            # the full request instead of treating it as part of an app name.
+            or re.search(r"\b(?:niet|geen|nooit)\b", name, re.I)
             or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
         ):
             return None

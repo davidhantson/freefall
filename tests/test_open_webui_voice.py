@@ -1,13 +1,17 @@
 """Loopback tests. No microphone, account, model, screen or OS actions."""
 
 import asyncio
+import io
 import json
 import os
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
+from PIL import Image
 from websockets.asyncio.server import serve
 
+from freefall import instant
 from freefall.audio.local_conversation import pcm16_16k
 from freefall.audio.stt import make_stt
 from freefall.brain.loop import Brain, BrainConfig
@@ -173,3 +177,55 @@ class Voice(unittest.IsolatedAsyncioTestCase):
         brain._planner_rethink = True
         self.assertEqual(Brain._planner_options(brain, 3)["reasoning_effort"], "xhigh")
         self.assertTrue(provider.payload([], [], 10)["stream"])
+
+    async def test_dutch_negation_reaches_the_planner_intact(self):
+        self.assertEqual(instant.match("Open Ebi").text, "Ebi")
+        for text in ("Open Ebi niet.", "Open geen tabblad", "Open dat nooit"):
+            self.assertIsNone(instant.match(text))
+        s = self.session
+        s.start = Session.start.__get__(s)
+        s.ws = Mock()
+        s.local = False
+        emit = s.emit
+
+        async def client_event(kind, **data):
+            await emit(kind, **data)
+            if kind == "computer.commands":
+                results = [dict(cmd_id=cmd["cmd_id"], at=1, ok=True) for cmd in data["cmds"]]
+                await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
+
+        s.emit = client_event
+        s.cfg.provider = "openai-compatible:muse-glimmer-1.5-30b"
+        s.cfg.planner_profile = "high"
+        s.cfg.base_urls["openai-compatible"] = "http://127.0.0.1:10002/v1"
+        self.assertEqual(s.mode, "dry-run")
+        self.assertEqual(s.cfg.decider, "local")
+        calls = []
+
+        def response(request):
+            calls.append(json.loads(request.content))
+            pieces = ['done "', "Ik laat Ebi dicht.", '"\n']
+            events = [{"choices": [{"delta": {"content": piece}}]} for piece in pieces]
+            reply = "".join("data: " + json.dumps(event) + "\n\n" for event in events) + "data: [DONE]\n\n"
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=reply)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            with patch("freefall.providers._http.client", return_value=client):
+                self.send()
+                await asyncio.wait_for(self.ready.wait(), 3)
+                self.assertFalse(calls)
+                frame = io.BytesIO()
+                Image.new("RGB", (800, 480), "gray").save(frame, "JPEG")
+                s.media(HEADER.pack(1, s.clock.now(), 1) + frame.getvalue())
+                await self.end()
+                if s.job:
+                    await asyncio.wait_for(s.job, 4)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["stream"])
+        self.assertEqual(calls[0]["reasoning_effort"], "xhigh")
+        self.assertIn("Open Ebi niet", str(calls[0]["messages"]))
+        self.assertIn("image_url", str(calls[0]["messages"]))
+        self.assertTrue(any(d.get("state") == "done" for k, d in self.events if k == "task.updated"))
+        commands = [cmd for k, d in self.events if k == "computer.commands" for cmd in d["cmds"]]
+        self.assertEqual([cmd["line"].split()[0] for cmd in commands], ["done"])
+        self.assertFalse(s.acted)

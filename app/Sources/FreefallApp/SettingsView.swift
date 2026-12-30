@@ -245,7 +245,7 @@ struct SettingsView: View {
                     }
                 }
                 if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key and its voice keys only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+                Text("Keys are saved in your login Keychain. Freefall passes the selected keys to the brain it starts on this Mac. The brain authenticates with each configured service using its own key. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
@@ -387,7 +387,7 @@ struct SettingsView: View {
                 Section(header: FormHeader("Speech to text")) {
                     LabeledContent("Recognition") { Text("Whisper Turbo + VoiceIO") }
                     LabeledContent("Endpoint detection") { Text("Silero + Smart Turn") }
-                    LabeledContent("Language") { Text("Automatic") }
+                    LabeledContent("Language") { Text("Server default") }
                     LabeledContent("Transcript restoration") { Text("Glimmer") }
                 }
             } else {
