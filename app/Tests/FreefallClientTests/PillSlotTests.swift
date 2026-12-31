@@ -1,68 +1,67 @@
-import CoreGraphics
+import AppKit
 import Foundation
 import Testing
 @testable import FreefallClient
 @testable import FreefallCore
 
-/// A confirmation is always drawn (public #3211: "Waiting for you" with no
-/// control, and the ask timed out). Before, the pill was drawn only with the
-/// buddy shown and its tip on or near the screen, so Show the buddy off, or
-/// a tip off every screen, left the question with nothing to click. The
-/// label pill still goes with the buddy. Nothing is posted and the overlay
-/// is never shown.
-@MainActor
-@Suite struct PillSlotTests {
-    /// The old rule, for the before/after cases below.
-    static func drewBefore(buddyVisible: Bool, tipNear: Bool, owns: Bool) -> Bool { buddyVisible && tipNear && owns }
-
-    @Test func aQuestionIsDrawnWithTheBuddyHiddenOrItsTipOffScreen() {
-        // (buddy shown, tip near this screen) for an open question: drawn now in every case, before only in the first.
-        for (visible, near) in [(true, true), (false, true), (true, false), (false, false)] {
-            #expect(OverlayRootView.drawsPill(buddyVisible: visible, asking: true, tipNear: near, owns: true),
-                    "question, buddy \(visible), tip near \(near)")
-            #expect(Self.drewBefore(buddyVisible: visible, tipNear: near, owns: true) == (visible && near))
+@MainActor @Suite struct PillSlotTests {
+    @Test func capsuleFollowsTheTurnAndNotTheBuddy() {
+        for visible in [true, false] {
+            let m = BuddyModel()
+            m.visible = visible
+            let start = CGPoint(x: 200, y: 100)
+            m.beginCommunication(at: start)
+            #expect(ActivityCapsule.slot(for: m) == .empty)
+            m.set(state: .listening)
+            m.transcript("Open de map", final: false)
+            m.transcript("Open de documentenmap", final: true)
+            #expect(m.bubble?.text == "Open de documentenmap" && m.bubble?.transcriptFinal == true)
+            #expect(ActivityCapsule.slot(for: m) == .label)
+            m.set(state: .thinking)
+            #expect(m.bubble?.retireAt != nil)
+            m.advance(pointer: CGPoint(x: 1700, y: 900))
+            #expect(m.communicationAnchor == start)
+            m.set(state: .working)
+            m.showStep("Open Finder")
+            #expect(m.bubble?.style == .step)
+            m.sayPartial("Gevonden")
+            m.say("Gevonden. De map is open.")
+            m.set(state: .done)
+            m.set(state: .idle)
+            #expect(ActivityCapsule.slot(for: m) == .label) // answer survives task completion
+            let next = CGPoint(x: 1800, y: 500)
+            m.beginCommunication(at: next)
+            m.set(state: .listening)
+            #expect(m.bubble == nil && m.communicationAnchor == next)
+            m.set(state: .idle)
+            #expect(ActivityCapsule.slot(for: m) == .empty)
         }
-        // The label goes with the buddy, as before.
-        #expect(OverlayRootView.drawsPill(buddyVisible: true, asking: false, tipNear: true, owns: true))
-        #expect(!OverlayRootView.drawsPill(buddyVisible: false, asking: false, tipNear: true, owns: true))
-        #expect(!OverlayRootView.drawsPill(buddyVisible: true, asking: false, tipNear: false, owns: true))
-        // One screen only: a screen that does not own the pill never draws it.
-        #expect(!OverlayRootView.drawsPill(buddyVisible: true, asking: true, tipNear: true, owns: false))
     }
 
-    /// A tip far off every screen: the nearest screen owns the pill, and its
-    /// centre is inside that screen's visible frame, so Cancel and Now can be
-    /// clicked.
-    @Test func aTipOffEveryScreenStillGivesOneScreenAPillInsideIt() {
-        let main = PillPlacement.Screen(bounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
-                                        visible: CGRect(x: 0, y: 25, width: 1440, height: 800))
-        let side = PillPlacement.Screen(bounds: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
-                                        visible: CGRect(x: 1440, y: 25, width: 1920, height: 1055))
-        let tip = CGPoint(x: -4000, y: 6000)
-        #expect(PillPlacement.owner(tip: tip, screens: [main, side]) == 0)
-        let size = CGSize(width: 420, height: 34)
-        let c = PillPlacement.center(body: tip, size: size, visible: main.visible)
-        let pill = CGRect(x: c.x - size.width / 2, y: c.y - size.height / 2, width: size.width, height: size.height)
-        #expect(main.visible.contains(pill), "pill \(pill)")
-    }
-
-    @Test func aConfirmationRequestTakesTheSlotWithTheBuddyHidden() {
+    @Test func aConfirmationAlwaysTakesTheSingleSlot() {
         var config = SessionConfig()
         config.mode = .dryRun
         config.captureEnabled = false
         let overlay = OverlayController()
-        let s = ClientSession(config: config, overlay: overlay)
+        let session = ClientSession(config: config, overlay: overlay)
         let m = overlay.model
-        m.visible = false  // Settings, Show the buddy off
-        #expect(PillContent.slot(for: m) == .empty)
-        s.handle(Envelope(type: EventType.confirmRequest, ts: 0,
-                          data: ["confirm_id": "k1", "cmd_id": "c1", "summary": "Send the message", "countdown_s": 10]))
-        #expect(PillContent.slot(for: m) == .confirm)
-        #expect(OverlayRootView.drawsPill(buddyVisible: m.visible, asking: m.confirm != nil, tipNear: false, owns: true),
-                "drawn with the buddy hidden and its tip off screen")
-        m.answerConfirm(false)
-        #expect(PillContent.slot(for: m) != .confirm)
-        #expect(!OverlayRootView.drawsPill(buddyVisible: m.visible, asking: m.confirm != nil, tipNear: true, owns: true),
-                "answered: the pill goes with the hidden buddy again")
+        for on in [false, true] {
+            m.visible = on
+            session.handle(Envelope(type: EventType.confirmRequest, ts: 0,
+                                    data: ["confirm_id": "k1", "cmd_id": "c1", "summary": "Send the message", "countdown_s": 10]))
+            #expect(ActivityCapsule.slot(for: m) == .confirm)
+            m.answerConfirm(false)
+            #expect(ActivityCapsule.slot(for: m) != .confirm)
+        }
+    }
+
+    @Test func longDutchTranscriptShowsItsLatestWords() {
+        let text = String(repeating: "Open het document en controleer de laatste wijzigingen. ", count: 15) + "De laatste woorden blijven zichtbaar."
+        let displayed = CapsuleText.tail(text, width: 310, lines: 3)
+        #expect(displayed.count < text.count)
+        #expect(displayed.hasSuffix("De laatste woorden blijven zichtbaar."))
+        let host = NSHostingView(rootView: CapsuleText(text: text, provisional: false, width: 310, lines: 3))
+        host.layoutSubtreeIfNeeded()
+        #expect(host.fittingSize.height > 0 && host.fittingSize.height < 80)
     }
 }

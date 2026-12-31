@@ -34,6 +34,8 @@ public final class BuddyModel: ObservableObject {
         /// The words so far of a say line still streaming (`say.partial`):
         /// it stays up, without fading, until its complete line replaces it.
         public var partial = false
+        /// The protocol marks a whole transcript snapshot final, not individual words.
+        public var transcriptFinal: Bool? = nil
         /// Seconds per typed-on character for a text of `count` characters.
         public static func perChar(_ count: Int) -> Double { min(0.022, 0.9 / Double(max(1, count))) }
         /// Characters visible at `time` (type-on 22 ms per char, capped 0.9 s).
@@ -137,21 +139,34 @@ public final class BuddyModel: ObservableObject {
     }
 
     public var followPointer = true
-    /// Global frame of the visible pill (for click routing), set by the view.
-    public var pillRect: CGRect?
-    /// Global frame of the Stop button on the shown label pill or capsule.
+    /// Measured global frame of the one communication capsule and its Stop target.
     public var stopRect: CGRect?
-    /// With the companion off: where the fixed capsule sits (Quartz global
-    /// top-left, ActivityIndicator.capsuleOrigin); nil while none is due.
-    @Published public var capsuleOrigin: CGPoint?
-    /// Global frame of the shown capsule, set by the view.
     public var capsuleRect: CGRect?
+    @Published var capsuleScreen: Int?
+    @Published var capsuleAlpha: Double = 1
+    /// Capture the user's physical pointer at the start, not the moving buddy.
+    var communicationAnchor: CGPoint?
+    var communicationGeneration = 0
+
+    public func beginCommunication(at pointer: CGPoint = Displays.pointer) {
+        communicationAnchor = pointer
+        communicationGeneration += 1
+        bubble = nil
+    }
+
+    func ensureCommunicationAnchor() {
+        if communicationAnchor == nil {
+            communicationAnchor = Displays.pointer
+            communicationGeneration += 1
+        }
+    }
+
     /// While paused, the label pill keeps the width it had when it was
     /// acting, so Stop stays under the pointer. Moving onto Stop is a touch
     /// that pauses the task, and the shorter "Paused" pulled Stop away.
     public private(set) var holdWidth: CGFloat?
 
-    var shownRect: CGRect? { visible ? pillRect : capsuleRect }
+    var shownRect: CGRect? { capsuleRect }
 
     /// The width to hold after a state change: the shown width when an
     /// acting pill pauses, the held one through Paused to Stopped, none
@@ -170,7 +185,7 @@ public final class BuddyModel: ObservableObject {
 
     /// The pointer is over the paused pill (with a margin): hold the buddy still.
     func holdsOverPausedPill(pointer: CGPoint) -> Bool {
-        guard state == .paused, visible, let r = pillRect else { return false }
+        guard state == .paused, visible, let r = stopRect else { return false }
         return r.insetBy(dx: -16, dy: -16).contains(pointer)
     }
 
@@ -182,7 +197,7 @@ public final class BuddyModel: ObservableObject {
     /// What the indicator shows now (ActivityIndicator.kind).
     public var indicatorKind: ActivityIndicator.Kind {
         ActivityIndicator.kind(state: state, companionOn: visible, confirmPending: confirm != nil,
-                               sharingWholeScreen: sharingWholeScreen)
+                               sharingWholeScreen: sharingWholeScreen, communicating: bubble.map { $0.style != .step } ?? false)
     }
 
     /// True while something besides the idle breath is animating: flying,
@@ -190,6 +205,7 @@ public final class BuddyModel: ObservableObject {
     /// callback. The overlay steps at 60 Hz then and breathes at 12 Hz
     /// otherwise (see `OverlayController.stepInterval`).
     public var wantsFastSteps: Bool {
+        if indicatorKind == .capsule { return true }
         if flight != nil || tracePath != nil || !landing.isEmpty || errorStart != nil { return true }
         if rawLevel > 0 || ripple != nil { return true }
         // Wake just before a Guide hold ends so the first spring step back
@@ -228,6 +244,7 @@ public final class BuddyModel: ObservableObject {
 
     public func set(state s: BuddyState, text: String? = nil) {
         let changed = s != state
+        if s != .idle { ensureCommunicationAnchor() }
         holdWidth = Self.holdWidth(entering: s, from: state, shown: changed && !labelText.isEmpty ? shownRect?.width : nil,
                                    held: holdWidth)
         if changed, visible, s == .paused, Self.acts(state) {
@@ -236,6 +253,7 @@ public final class BuddyModel: ObservableObject {
             holdUntil = max(holdUntil ?? 0, Self.now + Self.pausedHold)
         }
         state = s
+        if s == .thinking || s == .working { retireTranscript() }
         if s == .idle || s == .paused || s == .done || s == .error {
             retireTaskBubble()
         }
@@ -246,7 +264,7 @@ public final class BuddyModel: ObservableObject {
         }
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
-        stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
+        stateReset = (s == .error || s == .done || (s == .paused && labelText == "Stopped")) ? Self.now + 4 : nil
         if s != .waiting, let c = confirm {
             // Never drop a pending confirmation silently: the brain is blocked
             // on the reply. Leaving the waiting state answers no.
@@ -260,6 +278,7 @@ public final class BuddyModel: ObservableObject {
     public func showError(_ text: String) { set(state: .error, text: CompanionNotice.fit(text)) }
 
     public func say(_ text: String, at now: Double = BuddyModel.now) {
+        ensureCommunicationAnchor()
         bubble = Bubble(text: text, style: .say, start: continued(text, at: now) ?? now)
     }
 
@@ -267,6 +286,7 @@ public final class BuddyModel: ObservableObject {
     /// type-on going on from where it is as more words (and then the complete
     /// line, `say`) arrive.
     public func sayPartial(_ text: String, at now: Double = BuddyModel.now) {
+        ensureCommunicationAnchor()
         bubble = Bubble(text: text, style: .say, start: continued(text, at: now) ?? now, partial: true)
     }
 
@@ -282,9 +302,15 @@ public final class BuddyModel: ObservableObject {
         return now - (Double(b.visible(at: now)) + 0.5) * Bubble.perChar(text.count)
     }
 
-    public func transcript(_ text: String) {
+    public func transcript(_ text: String, final: Bool? = nil) {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearTranscript(); return }
-        bubble = Bubble(text: text, style: .transcript, start: Self.now)
+        ensureCommunicationAnchor()
+        let t = Self.now
+        // A final correction may arrive after the thinking label. Give the
+        // corrected text its own brief reading window, without changing STT.
+        bubble = Bubble(text: text, style: .transcript, start: t,
+                        retireAt: state == .thinking || state == .working ? t + 1 : nil,
+                        transcriptFinal: final)
     }
 
     /// Clear the actual cursor bubble, not the independent status label.
@@ -295,6 +321,7 @@ public final class BuddyModel: ObservableObject {
 
     /// One actual command at a time; never a model's private reasoning.
     public func showStep(_ text: String) {
+        ensureCommunicationAnchor()
         bubble = Bubble(text: text, style: .step, start: Self.now)
     }
 
@@ -631,6 +658,7 @@ public final class BuddyModel: ObservableObject {
         }
         if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
         if let b = bubble, b.expired(at: t) { bubble = nil }
+        if indicatorKind == .none { communicationAnchor = nil }
         if let c = confirm, c.remaining(at: t) <= 0 {
             answerConfirm(false)
             showError("Timed out. Action cancelled.")

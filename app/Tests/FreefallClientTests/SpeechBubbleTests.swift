@@ -32,7 +32,7 @@ import Testing
 @MainActor
 @Test func speechBubbleRendersAFrameBeforeTheReplyStarted() {
     let b = BuddyModel.Bubble(text: "I typed hello", style: .say, start: 100.0)
-    let view = SpeechBubble(bubble: b, time: 99.0, tailOnLeft: true)
+    let view = CapsuleText(text: String(b.text.prefix(b.visible(at: 99.0))), provisional: false, width: 300, lines: 3)
     _ = view.body
     let host = NSHostingView(rootView: view)
     host.layoutSubtreeIfNeeded()

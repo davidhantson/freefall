@@ -147,6 +147,10 @@ public struct LabelPill: View {
     public var onStop: () -> Void
     /// At least this wide, Stop kept at the trailing edge (BuddyModel.holdWidth).
     public var minWidth: CGFloat?
+    var micLevel: Double = 0
+    var statusOpacity: Double = 1
+    var maxLabelWidth: CGFloat? = nil
+    var showSurface = true
 
     public init(state: BuddyState, text: String, time: Double = 0, minWidth: CGFloat? = nil,
                 sharingWholeScreen: Bool = false, onStop: @escaping () -> Void) {
@@ -163,10 +167,23 @@ public struct LabelPill: View {
     }
 
     public var body: some View {
+        if showSurface {
+            row.floatingSurface(Capsule(), material: .ultraThinMaterial)
+        } else { row }
+    }
+
+    var row: some View {
         HStack(spacing: 7) {
-            Circle().fill(state.dot).frame(width: 6, height: 6)
-                .opacity(state == .listening ? 0.55 + 0.45 * cos(2 * .pi * time / 1.2) : 1)
-            labelText
+            if state == .listening {
+                // Real smoothed microphone level, not a decorative timer.
+                Circle().fill(state.dot)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(Theme.Motion.reduce ? 1 : 0.8 + 0.6 * micLevel)
+                    .opacity(statusOpacity * (0.65 + 0.35 * micLevel))
+            } else {
+                Circle().fill(state.dot).frame(width: 6, height: 6).opacity(statusOpacity)
+            }
+            labelText.lineLimit(1).frame(maxWidth: maxLabelWidth, alignment: .leading).opacity(statusOpacity)
                 .accessibilityLabel(showsWholeScreenBadge
                                     ? "Freefall, \(text). \(ActivityIndicator.wholeScreenAccessibilityLabel)"
                                     : "Freefall, \(text)")
@@ -183,7 +200,9 @@ public struct LabelPill: View {
                 .background(Capsule().fill(Theme.Palette.canopy.opacity(0.14)))
                 .help(ActivityIndicator.wholeScreenAccessibilityLabel)
                 .accessibilityLabel(ActivityIndicator.wholeScreenAccessibilityLabel)
+                .opacity(statusOpacity)
             }
+            if minWidth != nil { Spacer(minLength: 0) }
             // The word, not only an icon: the way out is obvious (Esc twice
             // does the same through onStop).
             Button(action: onStop) {
@@ -193,7 +212,7 @@ public struct LabelPill: View {
                 }
                 .padding(.horizontal, 8)
                 .frame(minWidth: Self.stopHit, minHeight: Self.stopHit)
-                .background(Capsule().fill(Theme.Palette.ink.opacity(0.10)))
+                .background(Capsule().fill(statusOpacity < 0.8 ? Theme.Palette.surface : Theme.Palette.ink.opacity(0.10)))
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -202,13 +221,11 @@ public struct LabelPill: View {
                 Color.clear.preference(key: StopFrameKey.self, value: g.frame(in: .named("overlay")))
             })
         }
-        // Its own size always: a held width never squeezes "Stop" to "St…".
-        .fixedSize()
+        // Expanded text and a paused status keep Stop at the same trailing edge.
         .padding(.leading, 10)
         .padding(.trailing, 2)
-        .frame(minWidth: minWidth, alignment: .trailing)
+        .frame(width: minWidth)
         .frame(height: Self.stopHit + 4)
-        .floatingSurface(Capsule(), material: .ultraThinMaterial)
         .fixedSize()
         .accessibilityElement(children: .contain)
     }
@@ -243,6 +260,7 @@ public struct ConfirmPill: View {
     /// is dimmed until then. It still takes the click, so an ignored one is
     /// logged.
     public var armed = true
+    var summaryWidth: CGFloat? = nil
     public var onApprove: (BuddyModel.ConfirmSource) -> Void
     public var onCancel: () -> Void
 
@@ -269,7 +287,10 @@ public struct ConfirmPill: View {
                 Text("\(secs)").font(Theme.Typography.monoStrong).foregroundStyle(Theme.Palette.ink)
             }
             .frame(width: 22, height: 22)
-            Text(summary).font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink).lineLimit(1)
+            Text(summary).font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink)
+                .lineLimit(summaryWidth == nil ? 1 : nil)
+                .frame(maxWidth: summaryWidth, alignment: .leading)
+                .fixedSize(horizontal: summaryWidth == nil, vertical: true)
             Text("Cancels in \(secs) s").font(Theme.Typography.callout.monospacedDigit()).foregroundStyle(Theme.Palette.ink2)
             Rectangle().fill(Theme.Palette.hairlineStrong).frame(width: 0.5, height: 18)
             Button("Cancel", action: onCancel)
@@ -283,7 +304,8 @@ public struct ConfirmPill: View {
         }
         .padding(.leading, 6)
         .padding(.trailing, 6)
-        .frame(height: 34)
+        .padding(.vertical, 6)
+        .frame(minHeight: 34)
         .floatingSurface(Capsule(), material: .ultraThinMaterial)
         .fixedSize()
         .accessibilityElement(children: .contain)
@@ -315,52 +337,41 @@ struct PillTextButton: ButtonStyle {
     }
 }
 
-/// Rounded bubble with a tail toward the buddy.
-public struct BubbleShape: Shape {
-    public var tailOnLeft: Bool
-    public func path(in r: CGRect) -> Path {
-        let tail: CGFloat = 8
-        let rect = CGRect(x: tailOnLeft ? r.minX + tail : r.minX, y: r.minY, width: r.width - tail, height: r.height)
-        var p = Path(roundedRect: rect, cornerRadius: min(Theme.Radius.bubble, rect.height / 2), style: .continuous)
-        let cy = r.midY
-        if tailOnLeft {
-            p.move(to: CGPoint(x: rect.minX + 1, y: cy - 5))
-            p.addQuadCurve(to: CGPoint(x: r.minX, y: cy), control: CGPoint(x: rect.minX - 2, y: cy - 1))
-            p.addQuadCurve(to: CGPoint(x: rect.minX + 1, y: cy + 5), control: CGPoint(x: rect.minX - 2, y: cy + 1))
-        } else {
-            p.move(to: CGPoint(x: rect.maxX - 1, y: cy - 5))
-            p.addQuadCurve(to: CGPoint(x: r.maxX, y: cy), control: CGPoint(x: rect.maxX + 2, y: cy - 1))
-            p.addQuadCurve(to: CGPoint(x: rect.maxX - 1, y: cy + 5), control: CGPoint(x: rect.maxX + 2, y: cy + 1))
+/// A bounded text snapshot. Use native text layout to keep the last complete
+/// visual lines, not the last N characters (Dutch words can be very long).
+/// Equatable avoids relayout of unchanged transcript text on pose-only ticks.
+struct CapsuleText: View, Equatable {
+    let text: String
+    let provisional: Bool
+    let width: CGFloat
+    let lines: Int
+
+    static func tail(_ text: String, width: CGFloat, lines: Int) -> String {
+        guard !text.isEmpty, lines > 0 else { return "" }
+        let storage = NSTextStorage(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .medium)
+        ])
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(containerSize: CGSize(width: max(1, width - 4), height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+        var starts: [Int] = []
+        layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) { _, _, _, range, _ in
+            starts.append(layout.characterRange(forGlyphRange: range, actualGlyphRange: nil).location)
         }
-        return p
+        guard starts.count > lines else { return text }
+        return (text as NSString).substring(from: starts[starts.count - lines])
     }
-}
 
-public struct SpeechBubble: View {
-    public let bubble: BuddyModel.Bubble
-    public let time: Double
-    public let tailOnLeft: Bool
-
-    public var body: some View {
-        let shown = String(bubble.text.prefix(bubble.visible(at: time)))
-        HStack(spacing: 1) {
-            Text(shown)
-                .font(Theme.Typography.bubble)
-                .foregroundStyle(bubble.style == .transcript ? Theme.Palette.ink2 : Theme.Palette.ink)
-            if bubble.style == .transcript {
-                Rectangle().fill(Theme.Palette.canopy).frame(width: 1.5, height: 15)
-                    .opacity(time.truncatingRemainder(dividingBy: 1) < 0.5 ? 1 : 0)
-            }
-        }
-        .lineLimit(4)
-        .frame(maxWidth: 240 - 24, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.vertical, 9)
-        .padding(.leading, 12 + (tailOnLeft ? 8 : 0))
-        .padding(.trailing, 12 + (tailOnLeft ? 0 : 8))
-        .floatingSurface(BubbleShape(tailOnLeft: tailOnLeft), material: .regularMaterial)
-        .opacity(bubble.opacity(at: time))
-        .offset(y: -4 * (1 - bubble.opacity(at: time)))
-        .accessibilityHidden(true)
+    var body: some View {
+        Text(Self.tail(text, width: width, lines: lines))
+            .font(Theme.Typography.bubble)
+            .foregroundStyle(provisional ? Theme.Palette.ink2 : Theme.Palette.ink)
+            .lineLimit(lines)
+            .frame(width: width, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(text)
     }
 }

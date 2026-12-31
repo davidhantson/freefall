@@ -1964,6 +1964,7 @@ final class AppState: ObservableObject {
         }
         if listening { stopListening() }
         defer { if let permissions { recordStatus(permissions) } }
+        if session?.taskIsActive != true, overlay.model.confirm == nil { overlay.model.beginCommunication() }
         if usesLocalVoice, status == .connected, session?.taskIsActive != true, overlay.model.confirm == nil {
             overlay.model.set(state: .listening)
             overlay.drawNow()

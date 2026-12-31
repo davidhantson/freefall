@@ -146,6 +146,8 @@ public final class ClientSession {
     private var planning = false
     private var takeoverPending = false
     private var acceptsVoiceTranscript = false
+    private var liveUserSpeaking = false
+    private var liveHasSpoken = false
     private let taskVoiceLock = NSLock()
     private var taskVoiceMuted = false
     private var localVoiceRequested = false
@@ -416,29 +418,13 @@ public final class ClientSession {
             return self.capturer?.bound
         }
         simulation.targetBrowser = browser
-        endPillPark = { [weak self] in self?.overlay?.model.endPark() }
-        // Drive: the companion pill over a press point moves to the screen
-        // corner farthest from the target app's window (Executor.ownPointRefusal).
-        // Called on the executor's queue; the move runs on the main thread.
-        executor.moveOwnPill = { [weak self] point in
-            guard let self, let overlay = self.overlay, let d = Displays.containing(point) else { return false }
-            let window = Executor.targetWindow(at: point, pid: self.executor.frontmostPID())
-            let corner = Executor.farthestCorner(display: CGRect(x: d.x, y: d.y, width: d.widthPt, height: d.heightPt),
-                                                 from: window)
-            let moved = PillMove()
-            let done = DispatchSemaphore(value: 0)
-            DispatchQueue.main.async {
-                defer { done.signal() }
-                let m = overlay.model
-                guard Executor.pillMayMove(companionVisible: m.visible, confirmPending: m.confirm != nil) else { return }
-                m.park(at: corner)
-                self.pillParked = true
-                moved.value = true
-                self.events.log("the companion pill moved to a screen corner, clear of a press point")
-            }
-            // A stop on the main thread can wait on this queue: never wait long.
-            _ = done.wait(timeout: .now() + 0.3)
-            return moved.value
+        // The fixed capsule must never move to clear a target. Only its
+        // ordinary Stop target can yield for a posted click, using the
+        // existing guarded recheck. Confirmations and answer cards never yield.
+        executor.moveOwnPill = { point in
+            guard OwnWindows.takingClicksKind(at: point) == "stop button" else { return false }
+            OwnWindows.yieldPill()
+            return true
         }
         // Drive: a press refused at a Freefall window that does not move names
         // it in the client log (T8 mail-005 left no way to tell which one).
@@ -1016,7 +1002,7 @@ public final class ClientSession {
         cancelOnDeviceSpeech()  // the new recording replaces one still being transcribed
         taskVoiceLock.withLock { localVoiceRequested = false }
         acceptsVoiceTranscript = true
-        overlay?.model.clearTranscript()
+        overlay?.model.beginCommunication()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -1024,7 +1010,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
-        overlay?.model.clearTranscript()
+        overlay?.model.retireTranscript()
         talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
@@ -1096,6 +1082,8 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        liveUserSpeaking = false
+        liveHasSpoken = false
         cancelOnDeviceSpeech()
         taskVoiceLock.withLock { localVoiceRequested = provider == "local-voice" }
         acceptsVoiceTranscript = true
@@ -1106,6 +1094,8 @@ public final class ClientSession {
     }
 
     public func stopLive() {
+        liveUserSpeaking = false
+        liveHasSpoken = false
         acceptsVoiceTranscript = false
         overlay?.model.retireTranscript()
         send(EventType.liveStop, [String: String]())
@@ -2240,14 +2230,23 @@ public final class ClientSession {
             if let t = try? env.payload(LiveTranscript.self) {
                 if t.role == "user" {
                     guard acceptsVoiceTranscript, !takeoverPending, !localAudioMuted else { return }
-                    overlay?.model.transcript(t.text)
+                    overlay?.model.transcript(t.text, final: t.final)
                 } else { overlay?.model.say(t.text) }
                 events.liveTranscript(t)
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
                 if a.interrupted == true { voice?.flush() }
-                if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
+                if a.who == "user" {
+                    // A subsequent utterance starts a new presentation turn;
+                    // still keep its screen fixed throughout planning and execution.
+                    if a.active, !liveUserSpeaking, !busy, !planning, overlay?.model.confirm == nil {
+                        if liveHasSpoken { overlay?.model.beginCommunication() }
+                        liveHasSpoken = true
+                    }
+                    liveUserSpeaking = a.active
+                    if a.active, !busy { overlay?.model.set(state: .listening) }
+                }
                 events.liveActivity(a)
             }
         case EventType.clockReport:

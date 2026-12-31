@@ -96,7 +96,7 @@ import Testing
     @Test func theBuddysPillHoldsItsWidthToo() {
         let m = BuddyModel()
         m.visible = true
-        m.pillRect = CGRect(x: 300, y: 300, width: 180, height: 28)
+        m.capsuleRect = CGRect(x: 300, y: 300, width: 180, height: 28)
         m.set(state: .working, text: "Typing in Search")
         m.set(state: .paused, text: "Paused")
         #expect(m.holdWidth == 180)
@@ -108,7 +108,8 @@ import Testing
     @Test func aPausedBuddyWaitsForThePointerToReachStop() {
         let m = BuddyModel()
         m.visible = true
-        m.pillRect = CGRect(x: 300, y: 300, width: 180, height: 28)
+        m.capsuleRect = CGRect(x: 300, y: 300, width: 180, height: 28)
+        m.stopRect = CGRect(x: 430, y: 302, width: 48, height: 24)
         m.set(state: .working, text: "Scrolling")
         #expect(m.holdUntil == nil)
         let before = BuddyModel.now

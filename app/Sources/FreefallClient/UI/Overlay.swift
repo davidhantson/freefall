@@ -47,15 +47,7 @@ final class OverlayPanel: NSPanel {
     }
 }
 
-struct PillFrameKey: PreferenceKey {
-    static var defaultValue: CGRect = .null
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let n = nextValue()
-        if !n.isNull { value = n }
-    }
-}
-
-/// The fixed capsule's frame (companion off).
+/// The single communication capsule's frame.
 struct CapsuleFrameKey: PreferenceKey {
     static var defaultValue: CGRect = .null
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
@@ -73,7 +65,7 @@ struct StopFrameKey: PreferenceKey {
     }
 }
 
-/// Everything drawn on one screen: ink, trail, ripple, buddy, bubble, pill.
+/// Everything drawn on one screen: ink, trail, ripple, buddy and communication capsule.
 struct OverlayRootView: View {
     @ObservedObject var model: BuddyModel
     /// Quartz origin of this screen (global points, top-left).
@@ -82,37 +74,16 @@ struct OverlayRootView: View {
     /// Every screen (this one at `index`), for where the pill goes.
     var screens: [PillPlacement.Screen] = []
     var index = 0
-    @ViewState private var pillSize = PillPlacement.defaultSize
-
     func local(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x - origin.x, y: p.y - origin.y) }
 
-    /// Whether this screen draws the pill (label or confirmation). Only the
-    /// screen that owns it (PillPlacement.owner: the tip's screen, else the
-    /// nearest) ever does. The label goes with the buddy: shown, with its tip
-    /// on or near this screen. A question is drawn whenever one is open, even
-    /// with the buddy hidden (Show the buddy off) or its tip off every
-    /// screen; PillPlacement keeps it inside the visible frame. Before, both
-    /// cases left a confirmation waiting with no control (public #3211).
-    static func drawsPill(buddyVisible: Bool, asking: Bool, tipNear: Bool, owns: Bool) -> Bool {
-        guard owns else { return false }
-        return asking || (buddyVisible && tipNear)
-    }
-
-    /// This screen is the one the capsule is placed on.
-    var capsuleHere: Bool {
-        guard let o = model.capsuleOrigin else { return false }
-        return CGRect(origin: .zero, size: size).contains(local(o))
-    }
+    var capsuleHere: Bool { model.capsuleScreen == index && model.indicatorKind == .capsule }
 
     var body: some View {
         let pose = model.pose
         let tip = local(pose.tip)
-        let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width, y: tip.y + Theme.Buddy.tipToCenter.height)
         let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -60, dy: -60).contains(tip)
-        let ownsPill = PillPlacement.owner(tip: pose.tip, screens: screens).map { $0 == index } ?? true
         let visible = screens.indices.contains(index)
             ? screens[index].visible.offsetBy(dx: -origin.x, dy: -origin.y) : CGRect(origin: .zero, size: size)
-        let pillCenter = PillPlacement.center(body: center, size: pillSize, visible: visible)
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
@@ -142,64 +113,30 @@ struct OverlayRootView: View {
                     .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
                     .position(x: tip.x - 3 + 14 + pose.shake, y: tip.y - 3 + 14)
                     .allowsHitTesting(false)
-                if let b = model.bubble {
-                    let flip = center.x + 24 + 240 > size.width
-                    let w: CGFloat = 264, h: CGFloat = 140
-                    // Tail tip sits 16 pt from the body centre (bubble edge 24 pt).
-                    let x = flip ? center.x - 16 - w / 2 : center.x + 16 + w / 2
-                    SpeechBubble(bubble: b, time: pose.time, tailOnLeft: !flip)
-                        .frame(width: w, height: h, alignment: flip ? .trailing : .leading)
-                        .position(x: x, y: center.y)
-                        .allowsHitTesting(false)
-                }
             }
-            // Pill: under the body centre, kept inside this screen's visible
-            // frame (PillPlacement), on one screen only. A confirmation is
-            // always drawn (drawsPill): a question the user cannot see only
-            // times out.
-            if Self.drawsPill(buddyVisible: model.visible, asking: model.confirm != nil, tipNear: onThisScreen,
-                              owns: ownsPill)
-            {
-                PillContent(model: model, time: pose.time, control: .pill)
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
-                    })
-                    .frame(width: 600, height: 60)
-                    .position(pillCenter)
-            }
-            // Companion off: a task in progress still shows, in a capsule
-            // that stays put next to the front window (ActivityIndicator).
-            if !model.visible, let o = model.capsuleOrigin, CGRect(origin: .zero, size: size).contains(local(o)),
-               model.indicatorKind == .capsule {
-                PillContent(model: model, time: pose.time, control: .capsule)
-                    .fixedSize()
+            if capsuleHere {
+                ActivityCapsule(model: model, time: pose.time, visible: visible)
                     .background(GeometryReader { g in
                         Color.clear.preference(key: CapsuleFrameKey.self, value: g.frame(in: .named("overlay")))
                     })
-                    .padding(.leading, local(o).x)
-                    .padding(.top, local(o).y)
+                    // Centre in the chosen visible frame, with a fixed top.
+                    .frame(width: visible.width, alignment: .top)
+                    .offset(x: visible.minX, y: ActivityIndicator.capsuleAnchor(visible: visible).y)
+                    .transition(.opacity)
+                    .animation(Theme.Motion.snappy, value: model.indicatorKind)
             }
         }
         .coordinateSpace(name: "overlay")
-        .frame(width: size.width, height: size.height)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .onPreferenceChange(StopFrameKey.self) { r in
-            // Only the screen showing the pill or capsule clears it.
-            let shows = model.visible ? ownsPill : capsuleHere
-            if r.isNull { if shows { model.stopRect = nil }; return }
-            model.stopRect = r.offsetBy(dx: origin.x, dy: origin.y)
+            guard model.capsuleScreen == index else { return }
+            model.stopRect = r.isNull ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
         }
         .onPreferenceChange(CapsuleFrameKey.self) { r in
-            if r.isNull { if capsuleHere { model.capsuleRect = nil }; return }
-            model.capsuleRect = r.offsetBy(dx: origin.x, dy: origin.y)
+            guard model.capsuleScreen == index else { return }
+            model.capsuleRect = r.isNull ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
         }
-        .onPreferenceChange(PillFrameKey.self) { r in
-            if !r.isNull { pillSize = r.size }
-            // Only the screen that shows the pill clears it, so a screen that
-            // just gave the pill to another never drops its click rect.
-            if r.isNull && !ownsPill { return }
-            model.pillRect = r.isNull ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
-        }
-        .accessibilityHidden(model.confirm == nil)
+        .accessibilityHidden(!capsuleHere)
     }
 }
 
@@ -275,44 +212,93 @@ struct InkLayer: View {
     }
 }
 
-/// Confirmation pill when a confirm is pending, else the label pill.
-struct PillContent: View {
+/// One communication surface; confirmation always wins over status and text.
+struct ActivityCapsule: View {
     @ObservedObject var model: BuddyModel
     let time: Double
-    /// Which confirmation view this is, for the rest a click on Allow needs.
-    var control: BuddyModel.ConfirmControl = .pill
+    let visible: CGRect
 
-    /// What the pill's one slot shows.
     enum Slot: Equatable { case confirm, label, empty }
 
     static func slot(for model: BuddyModel) -> Slot {
         if model.confirm != nil { return .confirm }
-        if model.state != .idle && !model.labelText.isEmpty { return .label }
+        if model.indicatorKind == .capsule { return .label }
         return .empty
     }
 
+    var message: BuddyModel.Bubble? {
+        guard let b = model.bubble else { return nil }
+        switch b.style {
+        case .say: return b
+        case .transcript: return model.state == .working || model.state == .waiting ? nil : b
+        case .step: return nil  // the current step is the compact status line
+        }
+    }
+
     var body: some View {
+        let width = ActivityIndicator.capsuleWidth(visible: visible)
+        let alpha = model.capsuleAlpha
+        let statusAlpha = ActivityIndicator.statusAlpha(proximity: alpha, state: model.state,
+                                                        sharingWholeScreen: model.sharingWholeScreen,
+                                                        confirmPending: model.confirm != nil)
         Group {
-            switch Self.slot(for: model) {
-            case .confirm:
-                if let c = model.confirm {
-                    ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total,
-                                hovering: c.hoverStart != nil, armed: c.armed(at: time),
-                                onApprove: { model.answerConfirm(true, source: $0, from: control) },
-                                onCancel: { model.answerConfirm(false) })
-                        // Every move, so a move Freefall posts restarts the rest Allow needs.
-                        .onContinuousHover { phase in
-                            if case .active = phase { model.hoverConfirm(true, on: control) } else { model.hoverConfirm(false, on: control) }
-                        }
+            if let c = model.confirm {
+                confirmation(c, width: width)
+            } else if Self.slot(for: model) == .label {
+                let b = message
+                VStack(spacing: 0) {
+                    if model.state != .idle {
+                        status(width: b == nil ? model.holdWidth.map { min(width, $0) } : width,
+                               opacity: statusAlpha)
+                    }
+                    if let b {
+                        let shown = String(b.text.prefix(b.visible(at: time)))
+                        let lines = b.style == .transcript ? 3 : max(3, Int((visible.height - 70) / 18))
+                        CapsuleText(text: shown, provisional: b.style == .transcript && b.transcriptFinal == false,
+                                    width: max(1, width - 24), lines: lines)
+                            .equatable()
+                            .padding(.horizontal, 12)
+                            .padding(.top, model.state == .idle ? 10 : 4)
+                            .padding(.bottom, 10)
+                            .opacity(alpha * b.opacity(at: time))
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
                 }
-            case .label:
-                LabelPill(state: model.state, text: model.labelText, time: time, minWidth: model.holdWidth,
-                          sharingWholeScreen: model.sharingWholeScreen, onStop: { model.onStop?() })
-            case .empty:
-                EmptyView()
+                .fixedSize(horizontal: true, vertical: true)
+                .background {
+                    Color.clear.floatingSurface(RoundedRectangle(cornerRadius: ActivityIndicator.radius),
+                                                material: .ultraThinMaterial)
+                        .opacity(statusAlpha)
+                }
+                .animation(Theme.Motion.snappy, value: b != nil)
             }
         }
-        .animation(Theme.Motion.snappy, value: model.state)
+    }
+
+    func status(width: CGFloat?, opacity: Double) -> some View {
+        let text = model.state == .working && model.bubble?.style == .step
+            ? "Working · " + String((model.bubble?.text ?? "").prefix(28))
+            : (model.labelText.isEmpty ? model.state.word : model.labelText)
+        var row = LabelPill(state: model.state, text: text, time: time, minWidth: width,
+                            sharingWholeScreen: model.sharingWholeScreen, onStop: { model.onStop?() })
+        row.micLevel = model.micLevel
+        row.statusOpacity = opacity
+        row.maxLabelWidth = max(24, ActivityIndicator.capsuleWidth(visible: visible) - (model.showsWholeScreenBadge ? 200 : 80))
+        row.showSurface = false
+        return row
+    }
+
+    func confirmation(_ c: BuddyModel.Confirm, width: CGFloat) -> some View {
+        var pill = ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total,
+                               hovering: c.hoverStart != nil, armed: c.armed(at: time),
+                               onApprove: { model.answerConfirm(true, source: $0, from: .capsule) },
+                               onCancel: { model.answerConfirm(false) })
+        pill.summaryWidth = max(24, width - 250)
+        return pill.onContinuousHover { phase in
+            if case .active = phase { model.hoverConfirm(true, on: .capsule) }
+            else { model.hoverConfirm(false, on: .capsule) }
+        }
     }
 }
 
@@ -325,8 +311,10 @@ public final class OverlayController {
     var timer: Timer?
     /// Every screen as the last rebuild saw it (for the capsule's place).
     var screenFrames: [PillPlacement.Screen] = []
-    /// When the capsule's place was last worked out (it follows the front window).
-    var capsulePlacedAt = -Double.infinity
+    /// Display identity survives screen reordering; if unplugged, choose the
+    /// nearest remaining display to the original interaction anchor.
+    var capsuleDisplayID: CGDirectDisplayID?
+    var capsuleGeneration = -1
     var observer: NSObjectProtocol?
     var readPointer: () -> CGPoint = { Displays.pointer }
     var lastPointer: CGPoint = .zero
@@ -380,6 +368,7 @@ public final class OverlayController {
     /// waits until that work returns to the run loop.
     public func drawNow() {
         draws += 1
+        placeCapsule()
         for p in panels {
             p.contentView?.layoutSubtreeIfNeeded()
             p.displayIfNeeded()
@@ -409,13 +398,20 @@ public final class OverlayController {
         let primaryHeight = all.first?.frame.height ?? 0
         let ids = all.map { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID() }
         let screens = zip(all, ids).map { screen, id in
-            PillPlacement.Screen(bounds: CGDisplayBounds(id),
-                                 visible: PillPlacement.quartz(appKit: screen.visibleFrame, primaryHeight: primaryHeight))
+            let bounds = CGDisplayBounds(id)
+            var visible = PillPlacement.quartz(appKit: screen.visibleFrame, primaryHeight: primaryHeight)
+            let top = max(visible.minY, bounds.minY + screen.safeAreaInsets.top)
+            visible = CGRect(x: visible.minX, y: top, width: visible.width, height: max(0, visible.maxY - top))
+            return PillPlacement.Screen(bounds: bounds, visible: visible)
         }
         screenFrames = screens
+        model.capsuleScreen = nil
+        model.capsuleRect = nil
+        model.stopRect = nil
         panels = zip(all, ids).enumerated().map { i, pair in
             let (screen, id) = pair
             let p = OverlayPanel(screen: screen, displayID: id)
+            p.sharingType = visibleToCapture ? .readOnly : .none
             let b = CGDisplayBounds(id)
             let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size, screens: screens, index: i))
             p.contentView = host
@@ -423,6 +419,7 @@ public final class OverlayController {
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: p.ignoresMouseEvents)
             return p
         }
+        placeCapsule()
     }
 
     func startStepping() {
@@ -486,36 +483,23 @@ public final class OverlayController {
         // Returning from Guide or Working can move the tip while the pointer is still.
         if hypot(pose.tip.x - tip.x, pose.tip.y - tip.y) > 0.5 { fastUntil = now + 0.4 }
         drawing.step(pointer: pointer, now: pose.time)
-        placeCapsule(now: pose.time)
-        // Clicks pass through except over a pill.
-        let clickable = Self.clickRects(companionOn: model.visible, confirmPending: model.confirm != nil,
-                                        yields: OwnWindows.pillYields, pill: model.pillRect,
-                                        capsule: model.capsuleRect, stop: model.stopRect)
-        // The pill takes clicks once the pointer reaches it, so drive mode
-        // treats it as a window on top even while the panel lets clicks through.
-        OwnWindows.setTakingClicks(clickable,
-                                   kind: model.confirm != nil ? "confirmation pill" : (model.visible ? "pill" : "stop button"))
-        let overPill = clickable.contains { $0.contains(pointer) }
-        model.pointerPolled(overPill: overPill,
-                            overControls: Self.confirmControlMask(at: pointer, companionOn: model.visible,
-                                                                  confirmPending: model.confirm != nil,
-                                                                  pill: model.pillRect, capsule: model.capsuleRect))
-        for p in panels where p.ignoresMouseEvents == overPill {
-            p.ignoresMouseEvents = !overPill
+        placeCapsule()
+        updateCapsuleAlpha(pointer: pointer)
+        // Noninteractive content is always click-through; the single
+        // confirmation's hover area pauses its countdown, as before.
+        let clickable = Self.clickRects(confirmPending: model.confirm != nil,
+                                        yields: OwnWindows.pillYields, capsule: model.capsuleRect,
+                                        stop: model.state != .idle ? model.stopRect : nil)
+        OwnWindows.setTakingClicks(clickable, kind: model.confirm != nil ? "confirmation pill" : "stop button")
+        let over = clickable.contains { $0.contains(pointer) }
+        model.pointerPolled(overPill: over,
+                            overControls: Self.confirmControlMask(at: pointer, confirmPending: model.confirm != nil,
+                                                                  capsule: model.capsuleRect))
+        for (i, p) in panels.enumerated() {
+            let takes = over && i == model.capsuleScreen
+            if p.ignoresMouseEvents == takes { p.ignoresMouseEvents = !takes }
         }
         IndicatorWatch.publish(acting: ActivityIndicator.acting(model.state) || model.confirm != nil, shown: indicatorSeen())
-    }
-
-    /// The part of the overlay that takes clicks (Quartz global points). With
-    /// the companion on, the whole pill, as before. With it off, only the
-    /// capsule's Stop button, so an agent click next to it still lands; a
-    /// confirmation takes its whole capsule (Approve and Cancel). A status
-    /// pill yields for a moment while Freefall clicks; a confirmation never.
-    static func clickRect(companionOn: Bool, confirmPending: Bool, yields: Bool,
-                          pill: CGRect?, capsule: CGRect?, stop: CGRect?) -> CGRect? {
-        if yields && !confirmPending { return nil }
-        let r = companionOn ? pill : (confirmPending ? capsule : stop)
-        return paddedClickRect(r)
     }
 
     /// `r` with the 2 pt margin a click area gets, or nil when there is no
@@ -525,63 +509,76 @@ public final class OverlayController {
         return r.insetBy(dx: -2, dy: -2)
     }
 
-    /// Every part of the overlay that takes clicks: `clickRect`, plus, with
-    /// the companion off and a confirmation pending, the pill drawn under the
-    /// pointer (`drawsPill` always draws a question). Before, only the capsule
-    /// took clicks then, so Allow in that pill never got hover or a click
-    /// (public #3561). Without a confirmation, or with the companion on, this
-    /// is `clickRect` alone. Each part is listed once.
-    static func clickRects(companionOn: Bool, confirmPending: Bool, yields: Bool,
-                           pill: CGRect?, capsule: CGRect?, stop: CGRect?) -> [CGRect] {
-        var out = [clickRect(companionOn: companionOn, confirmPending: confirmPending, yields: yields,
-                             pill: pill, capsule: capsule, stop: stop)].compactMap { $0 }
-        if confirmPending, !companionOn, let p = paddedClickRect(pill), !out.contains(p) { out.append(p) }
-        return out
+    static func clickRects(confirmPending: Bool, yields: Bool, capsule: CGRect?, stop: CGRect?) -> [CGRect] {
+        if yields && !confirmPending { return [] }
+        return [paddedClickRect(confirmPending ? capsule : stop)].compactMap { $0 }
     }
 
-    /// Which confirmation controls `pointer` is on, as `ConfirmControl` bits:
-    /// the capsule (companion off only) and the pill. 0 with no confirmation.
-    static func confirmControlMask(at pointer: CGPoint, companionOn: Bool, confirmPending: Bool,
-                                   pill: CGRect?, capsule: CGRect?) -> UInt8 {
-        guard confirmPending else { return 0 }
-        var mask: UInt8 = 0
-        if !companionOn, paddedClickRect(capsule)?.contains(pointer) == true {
-            mask |= BuddyModel.ConfirmControl.capsule.rawValue
-        }
-        if paddedClickRect(pill)?.contains(pointer) == true { mask |= BuddyModel.ConfirmControl.pill.rawValue }
-        return mask
+    static func confirmControlMask(at pointer: CGPoint, confirmPending: Bool, capsule: CGRect?) -> UInt8 {
+        guard confirmPending, paddedClickRect(capsule)?.contains(pointer) == true else { return 0 }
+        return BuddyModel.ConfirmControl.capsule.rawValue
     }
 
-    /// Companion off: put the capsule next to the front window, twice a second.
-    func placeCapsule(now: Double) {
-        guard !model.visible, model.indicatorKind == .capsule else {
-            if model.capsuleOrigin != nil { model.capsuleOrigin = nil }
-            // No screen reports the gone capsule's frame any more: drop it
-            // here, or the watch would count a capsule nobody sees as shown.
+    /// Keep a single display for the whole interaction, irrespective of
+    /// pointer movement. On a display disconnect only, choose a remaining one.
+    static func capsuleOwner(anchor: CGPoint, locked: CGDirectDisplayID?, screens: [PillPlacement.Screen],
+                             ids: [CGDirectDisplayID]) -> Int? {
+        if let locked, let i = ids.firstIndex(of: locked), screens.indices.contains(i) { return i }
+        return PillPlacement.owner(tip: anchor, screens: screens)
+    }
+
+    func placeCapsule() {
+        guard model.indicatorKind == .capsule else {
+            if model.capsuleScreen != nil { model.capsuleScreen = nil }
             model.capsuleRect = nil
-            if !model.visible { model.stopRect = nil }
-            capsulePlacedAt = -Double.infinity
+            model.stopRect = nil
+            capsuleDisplayID = nil
+            model.communicationAnchor = nil
             return
         }
-        guard now - capsulePlacedAt >= 0.5 || model.capsuleOrigin == nil else { return }
-        capsulePlacedAt = now
-        let front = ActivityIndicator.frontWindowFrame()
-        let anchor = front.map { CGPoint(x: $0.midX, y: $0.midY) } ?? Displays.pointer
-        guard let screen = PillPlacement.owner(tip: anchor, screens: screenFrames).map({ screenFrames[$0] }) else { return }
-        let size = model.capsuleRect?.size ?? PillPlacement.defaultSize
-        let o = ActivityIndicator.capsuleOrigin(size: size, frontWindow: front.flatMap { screen.bounds.intersects($0) ? $0 : nil },
-                                                visible: screen.visible)
-        if model.capsuleOrigin != o { model.capsuleOrigin = o }
+        let ids = panels.map(\.displayID)
+        guard !screenFrames.isEmpty else { return } // headless tests never create panels
+        if capsuleGeneration != model.communicationGeneration {
+            capsuleGeneration = model.communicationGeneration
+            capsuleDisplayID = nil
+        }
+        guard let i = Self.capsuleOwner(anchor: model.communicationAnchor ?? readPointer(),
+                                        locked: capsuleDisplayID, screens: screenFrames, ids: ids),
+              ids.indices.contains(i) else { return }
+        capsuleDisplayID = ids[i]
+        if model.capsuleScreen != i {
+            model.capsuleRect = nil
+            model.stopRect = nil
+            model.capsuleScreen = i
+        }
+    }
+
+    func updateCapsuleAlpha(pointer: CGPoint) {
+        let target: Double
+        if let rect = model.capsuleRect, model.confirm == nil,
+           !Theme.Accessibility.reduceTransparency, !Theme.Accessibility.increaseContrast {
+            target = ActivityIndicator.proximityAlpha(rect: rect, pointer: pointer,
+                                                     companion: model.visible ? model.pose.tip : nil)
+        } else { target = 1 }
+        // Reuse the overlay's existing frame steps; a low-pass filter, not
+        // a new animation or timer for every pointer or transcript update.
+        let old = model.capsuleAlpha
+        let next = Theme.Motion.reduce || Theme.Accessibility.reduceTransparency || abs(old - target) < 0.01 ? target : old + (target - old) * 0.22
+        if next != old { model.capsuleAlpha = next }
     }
 
     /// The pill or capsule is on screen the way the user sees it: its panel
     /// ordered in, opaque enough, not covered, and the view drawn.
     func indicatorSeen() -> Bool {
-        guard let r = model.visible ? model.pillRect : model.capsuleRect else { return false }
+        guard let r = model.capsuleRect, !r.isNull, !r.isEmpty, model.indicatorKind == .capsule else { return false }
         let mid = CGPoint(x: r.midX, y: r.midY)
-        guard let i = PillPlacement.owner(tip: mid, screens: screenFrames), panels.indices.contains(i) else { return false }
+        guard let i = model.capsuleScreen, panels.indices.contains(i), screenFrames.indices.contains(i),
+              screenFrames[i].bounds.contains(mid) else { return false }
         let p = panels[i]
-        return ActivityIndicator.seen(.init(orderedIn: p.isVisible, alpha: Double(p.alphaValue),
+        let alpha = ActivityIndicator.statusAlpha(proximity: model.capsuleAlpha, state: model.state,
+                                                 sharingWholeScreen: model.sharingWholeScreen,
+                                                 confirmPending: model.confirm != nil)
+        return ActivityIndicator.seen(.init(orderedIn: p.isVisible, alpha: Double(p.alphaValue) * alpha,
                                             occlusionVisible: p.occlusionState.contains(.visible), drawn: true))
     }
 }
