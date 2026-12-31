@@ -1555,6 +1555,19 @@ import Testing
         #expect(m.confirm == nil)
     }
 
+    @MainActor @Test func confirmationsOffDoesNotShowPillOrApprove() {
+        var config = SessionConfig()
+        config.confirmations = false
+        config.autoConfirm = true
+        let overlay = OverlayController()
+        let session = ClientSession(config: config, overlay: overlay)
+        var logged = [String]()
+        session.events.log = { logged.append($0.text) }
+        session.confirm(ConfirmRequest(confirmID: "c1", cmdID: nil, summary: "Check", countdown: 10))
+        #expect(overlay.model.confirm == nil)
+        #expect(logged == ["confirmation denied by confirmations off"])
+    }
+
     @Test func confirmWaitUsesTheShorterOfBrainAndSettings() {
         #expect(ClientSession.confirmWait(requested: 60, limit: 3) == 3)
         #expect(ClientSession.confirmWait(requested: 60, limit: 10) == 10)

@@ -17,8 +17,8 @@ public struct SessionConfig {
     public var targetApp: String?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
-    /// Ask before sending, deleting, paying or entering credentials. Off: ask
-    /// only before quitting an app or closing a window or tab.
+    /// Ask before risky actions. With an overlay, off declines any remaining
+    /// confirmation requests instead of showing the pill.
     public var confirmations = true
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
@@ -2304,13 +2304,14 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
-        if let o = overlay {
+        if let o = overlay, config.confirmations {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
             o.presentConfirmation()
         } else {
-            let ok = config.autoConfirm ?? false
-            events.log("confirmation \(public: ok ? "approved" : "denied") by --confirm policy")
+            let ok = overlay == nil && config.autoConfirm == true
+            let policy = overlay == nil ? "--confirm policy" : "confirmations off"
+            events.log("confirmation \(public: ok ? "approved" : "denied") by \(public: policy)")
             send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
         }
     }
