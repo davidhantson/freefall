@@ -70,6 +70,24 @@ import Testing
         #expect(ActivityIndicator.distance(to: r, from: r.origin) > 0)  // outside rounded corner
     }
 
+    @Test func visibleCapsuleRestsAndWakesWithoutTheBuddy() {
+        let c = OverlayController()
+        c.model.visible = false
+        for state in [BuddyState.listening, .paused] {
+            c.model.state = state
+            c.model.capsuleRect = Self.capsule
+            c.fastUntil = 0
+            #expect(!c.model.wantsFastSteps)
+            #expect(c.nextInterval() == 1.0 / 12)
+            c.fastUntil = BuddyModel.now + 1
+            #expect(c.nextInterval() == 1.0 / 60)
+            c.fastUntil = 0
+            #expect(c.nextInterval() == 1.0 / 12)
+            c.model.capsuleRect = nil
+            #expect(c.nextInterval() == 0.25)
+        }
+    }
+
     @Test func onlyStopTakesClicksAndConfirmNeverYields() {
         let r = Self.capsule, stop = Self.stop
         #expect(OverlayController.clickRects(confirmPending: false, yields: false, capsule: r, stop: stop)

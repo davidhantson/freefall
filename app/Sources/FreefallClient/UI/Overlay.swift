@@ -455,11 +455,13 @@ public final class OverlayController {
             }
     }
 
-    /// Drawings, clicks and confirmations continue when hidden. Pointer
-    /// motion needs the fast rate only while the buddy is visible.
+    /// A static capsule is visible even with the buddy hidden: retain the
+    /// normal resting cadence for its click targets, and wake for motion.
     func nextInterval() -> Double {
         if model.wantsFastSteps { return Self.activeInterval }
-        let visible = model.visible
+        let capsuleVisible = model.indicatorKind == .capsule
+            && (model.capsuleRect.map { !$0.isNull && !$0.isEmpty } ?? false)
+        let visible = model.visible || capsuleVisible
         let fast = (visible && BuddyModel.now < fastUntil) || !drawing.store.items.isEmpty
         return Self.stepInterval(visible: visible, fast: fast)
     }
@@ -565,6 +567,11 @@ public final class OverlayController {
         let old = model.capsuleAlpha
         let next = Theme.Motion.reduce || Theme.Accessibility.reduceTransparency || abs(old - target) < 0.01 ? target : old + (target - old) * 0.22
         if next != old { model.capsuleAlpha = next }
+        // Keep the existing fast timer running until the fade settles, even
+        // if the physical pointer has already come to rest.
+        if next != target && model.capsuleRect != nil {
+            fastUntil = max(fastUntil, BuddyModel.now + 0.4)
+        }
     }
 
     /// The pill or capsule is on screen the way the user sees it: its panel

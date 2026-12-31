@@ -208,7 +208,6 @@ public final class BuddyModel: ObservableObject {
     /// callback. The overlay steps at 60 Hz then and breathes at 12 Hz
     /// otherwise (see `OverlayController.stepInterval`).
     public var wantsFastSteps: Bool {
-        if indicatorKind == .capsule { return true }
         if flight != nil || tracePath != nil || !landing.isEmpty || errorStart != nil { return true }
         if rawLevel > 0 || ripple != nil { return true }
         // Wake just before a Guide hold ends so the first spring step back
