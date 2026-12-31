@@ -123,6 +123,15 @@ import Testing
         #expect((m.holdUntil ?? 0) >= before + 10.4)
     }
 
+    @Test func stoppedCapsuleRetiresInsteadOfStayingOnScreen() {
+        let m = BuddyModel()
+        m.set(state: .working)
+        m.set(state: .paused, text: "Stopped")
+        #expect(m.indicatorKind == .capsule)
+        m.advance(pointer: .zero, now: BuddyModel.now + 5)
+        #expect(m.state == .idle && m.indicatorKind == .none)
+    }
+
     @Test func aBuddyAtRestStillFollows() {
         let m = BuddyModel()
         m.visible = true

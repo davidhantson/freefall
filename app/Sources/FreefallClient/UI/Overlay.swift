@@ -248,7 +248,7 @@ struct ActivityCapsule: View {
                 let b = message
                 VStack(spacing: 0) {
                     if model.state != .idle {
-                        status(width: b == nil ? model.holdWidth.map { min(width, $0) } : width,
+                        status(width: model.holdWidth.map { min(width, $0) } ?? (b == nil ? nil : width),
                                opacity: statusAlpha)
                     }
                     if let b {
