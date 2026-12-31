@@ -2241,7 +2241,7 @@ public final class ClientSession {
                     // A subsequent utterance starts a new presentation turn;
                     // still keep its screen fixed throughout planning and execution.
                     if a.active, !liveUserSpeaking, !busy, !planning, overlay?.model.confirm == nil {
-                        if liveHasSpoken { overlay?.model.beginCommunication() }
+                        if liveHasSpoken { overlay?.model.beginCommunication(retainingTranscript: true) }
                         liveHasSpoken = true
                     }
                     liveUserSpeaking = a.active

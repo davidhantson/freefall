@@ -91,3 +91,10 @@ import Testing
     m.sayPartial("Next", at: 101.0)
     #expect(m.bubble?.start == 101.0)
 }
+
+@Test func longCompletedRepliesHaveEnoughReadingTime() {
+    let text = String(repeating: "woord ", count: 100)
+    let b = BuddyModel.Bubble(text: text, style: .say, start: 100)
+    #expect(!b.expired(at: 120))
+    #expect(b.expired(at: 125))
+}

@@ -49,8 +49,11 @@ public final class BuddyModel: ObservableObject {
             if partial { return time > start + Self.partialLimit }  // its line never came
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
-            return time > start + typed + 3 + 0.04 * words + Theme.Duration.slow
+            return time > start + typed + Self.readingTime(words: words) + Theme.Duration.slow
         }
+        /// Give full replies a readable dwell (roughly 300 words/minute)
+        /// rather than expiring a multi-line answer like a short status.
+        static func readingTime(words: Double) -> Double { 3 + 0.2 * words }
         /// Streamed words with no complete line after this long are gone (a lost connection).
         public static let partialLimit = 30.0
         public func opacity(at time: Double) -> Double {
@@ -58,7 +61,7 @@ public final class BuddyModel: ObservableObject {
             guard style == .say, !partial else { return 1 }
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
-            let fadeStart = start + typed + 3 + 0.04 * words
+            let fadeStart = start + typed + Self.readingTime(words: words)
             return time < fadeStart ? 1 : max(0, 1 - (time - fadeStart) / Theme.Duration.slow)
         }
     }
@@ -148,10 +151,10 @@ public final class BuddyModel: ObservableObject {
     var communicationAnchor: CGPoint?
     var communicationGeneration = 0
 
-    public func beginCommunication(at pointer: CGPoint = Displays.pointer) {
+    public func beginCommunication(at pointer: CGPoint = Displays.pointer, retainingTranscript: Bool = false) {
         communicationAnchor = pointer
         communicationGeneration += 1
-        bubble = nil
+        if !retainingTranscript || bubble?.style != .transcript || bubble?.retireAt != nil { bubble = nil }
     }
 
     func ensureCommunicationAnchor() {

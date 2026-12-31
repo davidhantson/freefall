@@ -347,7 +347,11 @@ struct CapsuleText: View, Equatable {
     let lines: Int
 
     static func tail(_ text: String, width: CGFloat, lines: Int) -> String {
-        guard !text.isEmpty, lines > 0 else { return "" }
+        snapshot(text, width: width, lines: lines).text
+    }
+
+    static func snapshot(_ text: String, width: CGFloat, lines: Int) -> (text: String, lines: Int) {
+        guard !text.isEmpty, lines > 0 else { return ("", 1) }
         let storage = NSTextStorage(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 13.5, weight: .medium)
         ])
@@ -361,17 +365,22 @@ struct CapsuleText: View, Equatable {
         layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) { _, _, _, range, _ in
             starts.append(layout.characterRange(forGlyphRange: range, actualGlyphRange: nil).location)
         }
-        guard starts.count > lines else { return text }
-        return (text as NSString).substring(from: starts[starts.count - lines])
+        guard starts.count > lines else { return (text, max(1, starts.count)) }
+        return ((text as NSString).substring(from: starts[starts.count - lines]), lines)
     }
 
     var body: some View {
-        Text(Self.tail(text, width: width, lines: lines))
+        let visible = Self.snapshot(text, width: width, lines: lines)
+        return Text(visible.text)
             .font(Theme.Typography.bubble)
             .foregroundStyle(provisional ? Theme.Palette.ink2 : Theme.Palette.ink)
             .lineLimit(lines)
             .frame(width: width, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(height: CGFloat(visible.lines) * 18, alignment: .topLeading)
+            .clipped()
+            // Animate only when an actual wrapped line changes, never on every word.
+            .animation(Theme.Motion.snappy, value: visible.lines)
             .accessibilityLabel(text)
     }
 }
