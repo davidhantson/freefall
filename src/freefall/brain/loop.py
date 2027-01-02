@@ -2906,7 +2906,7 @@ class Brain:
         self.telemetry = telemetry
         if hasattr(self.provider, "set_cache_key"):
             session_seed = getattr(telemetry, "session_id", None)
-            if session_seed:
+            if session_seed and (getattr(telemetry, "trace", None) is None or telemetry.enabled):
                 self.provider.set_cache_key(session_seed)
         self._ax_anchor_lines: dict[int, str] | None = None
         self._ax_anchor_turn: int | None = None
@@ -10170,7 +10170,7 @@ class Brain:
                 self._model_failed = not failed
                 detail = error_text(exc, limit=500)
                 self.print(f"provider error: {detail[:300]}")
-                self._log("provider_error", error=detail)
+                self._log("provider_error", error=detail, error_type=type(exc).__name__)
             children = [disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()
@@ -10237,6 +10237,15 @@ class Brain:
             text=reply_text,
             prose=parser.prose[-5:],
             ttft_ms=ttft,
+            provider_request_t=(
+                self.clock.from_mono(pt.request_start) if getattr(pt, "request_start", None) is not None else None
+            ),
+            provider_done_t=self.clock.from_mono(pt.done_at) if getattr(pt, "done_at", None) is not None else None,
+            provider_duration_ms=(
+                (pt.done_at - pt.request_start) * 1000
+                if getattr(pt, "done_at", None) is not None and getattr(pt, "request_start", None) is not None
+                else None
+            ),
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
             cached_tokens=cached_tokens,

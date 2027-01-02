@@ -38,6 +38,7 @@ class OpenWebUISpeech:
         self.name = f"open-webui:{model}"
         self.language = cfg.stt_language or "auto"
         self.context = lambda: {"memory": False, "history": []}
+        self.trace_headers = dict
 
     async def stream(self, queue, partial=None):
         # The decoder has no resume cursor. Keep this turn in RAM only. A
@@ -90,11 +91,12 @@ class OpenWebUISpeech:
                 receiver.cancel()
                 await asyncio.gather(sender, receiver, return_exceptions=True)
 
+        headers = {"Authorization": "Bearer " + self.key, **self.trace_headers()}
         delays = backoff(initial_delay=0)
         while True:
             try:
                 async with _VoiceConnection(
-                    self.url, proxy=ws_proxy(self.url), additional_headers={"Authorization": "Bearer " + self.key}
+                    self.url, proxy=ws_proxy(self.url), additional_headers=headers
                 ) as ws:
                     return await run(ws)
             except InvalidStatus as exc:

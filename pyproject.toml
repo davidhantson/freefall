@@ -75,6 +75,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Explicit Ebi OTLP export; no collector or auto-instrumentation.
+observability = ["opentelemetry-sdk==1.45.2", "opentelemetry-exporter-otlp-proto-http==1.45.2"]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -685,10 +686,12 @@ class Session:
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
-        if getattr(cfg, "log_sessions", False):
+        export = os.getenv("EBISON_AI_OTEL_ENABLED", "").lower() == "true"
+        logs = getattr(cfg, "log_sessions", False)
+        if logs or export:
             from ..telemetry import Telemetry
 
-            self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+            self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id, enabled=logs, export=export)
 
     async def decider_unavailable(self, cls: str) -> None:
         """The risk decider failed and the local check scores the line. Say
@@ -978,6 +981,8 @@ class Session:
                 self.audio_overflow = True
                 return
             if not self.audio:
+                if observed := getattr(self.telemetry, "trace", None):
+                    observed.begin_voice()
                 self.start_warming()  # the first audio of a request: the user is talking
                 self.begin_voice_anticipation()
             self.audio.extend(payload)
@@ -1053,6 +1058,8 @@ class Session:
     def drop_audio(self):
         """Discard the push to talk recording so far, and its early transcription."""
         self.audio.clear()
+        if observed := getattr(self.telemetry, "trace", None):
+            observed.discard_voice()
         if self.voice_anticipation is not None:
             self.voice_anticipation.cancel()
         if self.early is not None:
@@ -1079,6 +1086,8 @@ class Session:
             stt = make_stt(self.cfg.stt, self.cfg)
             if isinstance(stt, OpenWebUISpeech):
                 stt.context = self.voice_context
+                if observed := getattr(self.telemetry, "trace", None):
+                    stt.trace_headers = observed.headers
             return stt
         except LocalURLError as exc:  # a local Whisper URL that is not loopback
             self.speech_error = SpeechSetting(LOCAL_URL_SHORT, setting_detail(str(exc), raw_url), key)
@@ -1258,6 +1267,10 @@ class Session:
 
     async def listen(self, pcm, early=None, transcript: str | None = None, *, local_request=False):
         anticipation = self.voice_anticipation
+        observed = getattr(self.telemetry, "trace", None)
+        task_started = False
+        if observed is not None:
+            observed.begin_voice()
         # A committed OWUI recording must never be resubmitted to another recognizer.
         streaming_voice = local_request or self.cfg.stt.startswith("open-webui:")
         try:
@@ -1325,10 +1338,13 @@ class Session:
                 await self.emit("error", code="audio", message=LIVE_HEARS_NOW)
                 return
             if not self.guard_tripped():
+                if observed is not None:
+                    observed.final_voice()
                 if self.voice_anticipation is not None:
                     await self.start(text, user=True, voice=True)
                 else:
                     await self.start(text, user=True)  # spoken by the user
+                task_started = True
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -1380,6 +1396,8 @@ class Session:
         finally:
             if self.voice_anticipation is anticipation:
                 await self.finish_anticipation()
+            if observed is not None and not task_started:
+                observed.discard_voice()
 
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
@@ -2436,6 +2454,9 @@ class Session:
             prepared, self.voice_committed = self.voice_committed, None
             if prepared is not None:
                 await prepared.close()
+            if observed := getattr(self.telemetry, "trace", None):
+                # Native run_done has already ended normal tasks. Record early failures too.
+                observed.finish_task("stopped" if t.id in self.stopped else "incomplete")
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate, experience)

@@ -1,4 +1,4 @@
-"""Local-only JSONL log of timings and events. Nothing ever leaves the machine.
+"""Local JSONL log of timings and events. Opt-in OTLP exports only allowlisted timings.
 
 One file per session under `runs/`. Each line is a JSON object with `t`
 (session seconds), `type` and fields. Frames are not stored, only their
@@ -26,12 +26,20 @@ from .private_dir import make_private_dir
 
 
 class Telemetry:
-    def __init__(self, runs_dir: str | Path, clock: SessionClock, session_id: str | None = None, enabled: bool = True):
+    def __init__(
+        self, runs_dir: str | Path, clock: SessionClock, session_id: str | None = None,
+        enabled: bool = True, export: bool = False,
+    ):
         self.clock = clock
         self.session_id = session_id or time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         self.enabled = enabled
         self.path: Path | None = None
         self._fh = None
+        self.trace = None
+        if export:
+            from .otel import TraceSink
+
+            self.trace = TraceSink.create(self.session_id)
         if enabled:
             d = Path(runs_dir)
             # Requests and model replies land here: a new runs dir and every log are owner-only.
@@ -42,6 +50,8 @@ class Telemetry:
             self._fh = os.fdopen(fd, "a", encoding="utf-8")
 
     def event(self, type_: str, **fields: Any) -> None:
+        if self.trace is not None:
+            self.trace.event(type_, fields)
         if not self._fh:
             return
         rec = {"t": round(self.clock.now(), 4), "type": type_, **scrub_obj(fields)}
@@ -54,6 +64,8 @@ class Telemetry:
         self._fh.flush()
 
     def close(self) -> None:
+        if self.trace is not None:
+            self.trace.close()
         if self._fh:
             self._fh.close()
             self._fh = None
