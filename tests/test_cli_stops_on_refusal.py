@@ -97,7 +97,7 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
     )
     brain.executor.live = True
     brain.gate.live = True
-    timers = []
+    key_scheduled = False
     holder = {}
 
     async def confirm(cmd, verdict):
@@ -105,29 +105,31 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         # "y" while the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        # The key is pressed delay_s from now. The timer thread may run late on
-        # a slow machine, so the event carries its intended press time, as the
-        # monitor stamps a real key when the OS delivers it.
-        pressed = time.monotonic() + delay_s
-        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
-        timers.append(timer)
-        timer.start()
         return True
 
     brain.gate.confirm = confirm
     post = backend.post
 
     def paced(event):
+        nonlocal key_scheduled
         post(event)
-        if event.kind == "unicode":
+        if event.kind != "unicode":
+            return
+        if key_scheduled:
             time.sleep(pace_s)
+            return
+        key_scheduled = True
+        # Starting a thread inside confirm can take longer than delay_s on
+        # Windows. Schedule during the first chunk, after the prompt closed,
+        # and stamp the intended key time relative to that actual close.
+        pressed = brain._answered_t + delay_s
+        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
+        timer.start()
+        time.sleep(pace_s)
+        timer.join()
 
     backend.post = paced
-    try:
-        result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
-    finally:
-        for timer in timers:
-            timer.join()
+    result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
     return brain, backend, result
 
 
@@ -343,7 +345,7 @@ def test_a_release_all_line_still_lets_go_where_the_pointer_is():
 
 
 def test_takeover_while_the_gate_decides_skips_the_typing_line():
-    # From dev #202 (Platform): the user takes over while the safety gate is
+    # The user takes over while the safety gate is
     # still judging a `type` line. Fake input and a fake decider only;
     # nothing reaches the OS.
     class TakeoverDuringRisk(FakeDecider):
@@ -364,3 +366,76 @@ def test_takeover_while_the_gate_decides_skips_the_typing_line():
     asyncio.run(brain.run("fill the form"))
     assert backend.posted == []
     assert any(line.endswith("(skipped: interrupted)") and line.startswith("type") for line in brain.confirmed)
+
+
+@pytest.mark.parametrize("stop_during_run", [False, True], ids=["done", "stopped"])
+def test_brain_reports_failed_release_all_without_claiming_released(stop_during_run):
+    class FakeTelemetry:
+        def __init__(self):
+            self.events = []
+
+        def event(self, type_, **fields):
+            self.events.append((type_, fields))
+
+    brain, _, backend, _ = make('hold shift\ndone "ok"\n', dry_run=False, app_response_timeout_s=0.01)
+    tele = FakeTelemetry()
+    brain.telemetry = tele
+    output = []
+    brain.print = output.append
+    post = backend.post
+
+    def post_with_release_failure(ev):
+        if ev.kind == "key_up" and ev.key == "shift":
+            if stop_during_run:
+                raise OSError("blocked after stop")
+            raise OSError("blocked on exit")
+        post(ev)
+        if stop_during_run and ev.kind == "key_down" and ev.key == "shift":
+            brain.killswitch.trigger("stop")
+
+    backend.post = post_with_release_failure
+    result = asyncio.run(brain.run("hold and finish"))
+    expected_status = "stopped" if stop_during_run else "done"
+    assert result.status == expected_status
+    assert not any(line.startswith("released held input:") for line in output)
+    assert any(line.startswith("failed to release held input:") for line in output)
+    assert brain.executor.held.keys == ["shift"]
+    failed_events = [fields for kind, fields in tele.events if kind == "release_failed"]
+    assert len(failed_events) == 1 and failed_events[0]["errors"]
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "error"])
+def test_brain_exception_cleanup_reports_failed_release_and_keeps_outcome(cancel):
+    class FakeTelemetry:
+        def __init__(self):
+            self.events = []
+
+        def event(self, type_, **fields):
+            self.events.append((type_, fields))
+
+    brain, _, backend, _ = make('hold shift\nclick 10 10\ndone "ok"\n', dry_run=False, app_response_timeout_s=0.01)
+    tele = FakeTelemetry()
+    brain.telemetry = tele
+    output = []
+    brain.print = output.append
+    post = backend.post
+
+    def fail_on_click_and_release(ev):
+        if ev.kind == "mouse_down":
+            raise (asyncio.CancelledError if cancel else RuntimeError)("aborted")
+        if ev.kind == "key_up" and ev.key == "shift":
+            raise OSError("release blocked")
+        post(ev)
+
+    backend.post = fail_on_click_and_release
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(brain.run("hold then abort"))
+    else:
+        result = asyncio.run(brain.run("hold then error"))
+        assert result.status == "error" and "aborted" in (result.error or "")
+    assert not any(line.startswith("released held input:") for line in output)
+    assert any(line.startswith("failed to release held input:") for line in output)
+    assert brain.executor.held.keys == ["shift"]
+    failed_events = [fields for kind, fields in tele.events if kind == "release_failed"]
+    assert len(failed_events) == 1 and failed_events[0]["errors"]

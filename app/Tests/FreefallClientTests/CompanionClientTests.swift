@@ -37,6 +37,73 @@ final class FakeInputs: AudioInputListing {
 /// Copy, Insert, launch at login and the microphone choice, all through
 /// fakes: no pasteboard, login item, microphone or posted events.
 @Suite struct CompanionClientTests {
+    @MainActor @Test func localVoiceFollowsTheActiveTaskAndDropsLateTranscripts() {
+        let session = ClientSession(config: SessionConfig())
+        var heard: [String] = []
+        session.events.liveTranscript = { heard.append($0.text) }
+        func transcript(_ text: String) {
+            session.handle(Envelope(type: EventType.liveTranscript, ts: 0, data: ["role": "user", "text": .string(text)]))
+        }
+        func task(_ id: String, _ state: String) {
+            session.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: ["task_id": .string(id), "state": .string(state)]))
+        }
+        session.startLive(provider: "local-voice")
+        session.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": "local-voice"]))
+        transcript("first")
+        task("a", "active")
+        task("b", "active")
+        task("a", "done")
+        #expect(session.taskIsActive && session.activeTaskID == "b")
+        transcript("during task")
+        task("b", "done")
+        #expect(!session.taskIsActive && session.activeTaskID == nil)
+        transcript("next")
+        session.stopLive()
+        transcript("late")
+        #expect(heard == ["first", "next"])
+    }
+
+    @Test func transcriptBubbleClearsOnTerminalStates() {
+        let buddy = BuddyModel()
+        for state: BuddyState in [.paused, .idle, .done, .error] {
+            buddy.transcript("Open Gmail")
+            #expect(buddy.bubble?.style == .transcript)
+            buddy.set(state: state)
+            let deadline = buddy.bubble?.retireAt ?? 0
+            #expect(deadline > BuddyModel.now)
+            buddy.set(state: state)
+            #expect(buddy.bubble?.retireAt == deadline)
+            #expect((buddy.bubble?.opacity(at: deadline - 0.15) ?? 0) > 0)
+            buddy.advance(pointer: .zero, now: deadline + 0.01)
+            #expect(buddy.bubble == nil)
+        }
+        buddy.transcript("Open Finder")
+        buddy.clearTranscript()
+        #expect(buddy.bubble == nil)
+        buddy.say("Done")
+        buddy.clearTranscript()
+        #expect(buddy.bubble?.style == .say)
+    }
+    @Test func actualStepReplacesTranscriptAndRetiresOnPause() {
+        let buddy = BuddyModel()
+        buddy.transcript("Open Finder")
+        buddy.showStep("Open Finder")
+        #expect(buddy.bubble?.style == .step)
+        buddy.retireTranscript()
+        #expect(buddy.bubble?.retireAt == nil)
+        buddy.set(state: .paused)
+        let deadline = buddy.bubble?.retireAt ?? 0
+        #expect(deadline > BuddyModel.now)
+        buddy.transcript("Open Mail")
+        #expect(buddy.bubble?.retireAt == nil)
+        buddy.advance(pointer: .zero, now: deadline + 0.01)
+        #expect(buddy.bubble?.text == "Open Mail")
+    }
+    @Test func stepLabelsDoNotExposeTypedText() {
+        #expect(ClientSession.stepLabel(.type(text: "private text")) == "Type text")
+        #expect(ClientSession.stepLabel(.open(target: "Finder")) == "Open Finder")
+    }
+
     @Test func privateModeInsertRule() {
         // Whole screen: no restriction.
         #expect(ClientSession.insertRefusal(mode: .drive, targetApp: nil, targetFrontmost: false) == nil)
@@ -98,6 +165,43 @@ final class FakeInputs: AudioInputListing {
         #expect(pb.items.count == 1)
     }
 
+    /// Public #3574: Insert waits for focus to go back before it is sent.
+    /// Stop (or Esc twice) in that wait drops it, even when input resumes
+    /// before the wait ends; the next click still inserts.
+    @MainActor @Test(arguments: [false, true])
+    func stopCancelsDelayedInsert(doubleEscape: Bool) {
+        let s = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        let old = s.prepareInsert("Old")
+        if doubleEscape { s.userInput(.killAll) } else { s.userStop() }
+        s.resumeInput()
+        #expect(old() == nil)
+        #expect(!s.insertPending && sent.map(\.type) == [EventType.inputNack])
+        let fresh = s.prepareInsert("Fresh")
+        #expect(fresh() == true)
+        #expect(sent.map(\.type) == [EventType.inputNack, EventType.answerInsert])
+        #expect(sent.last?.data["text"]?.string == "Fresh")
+    }
+
+    /// Only the user's stop drops a waiting Insert: the brain's resting
+    /// "Listening", its "Paused" and a user-input interrupt do not.
+    @MainActor @Test func onlyTheUsersStopDropsADelayedInsert() {
+        let s = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        let insert = s.prepareInsert("Meet at 3 pm.")
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Listening")]))
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Paused")]))
+        s.userInput(.interrupt)
+        #expect(insert() == true)
+        #expect(sent.last?.type == EventType.answerInsert)
+        // A closed session sends nothing.
+        let late = s.prepareInsert("Later")
+        s.close()
+        #expect(late() == nil)
+    }
+
     @Test func insertGoesToTheBrainThenRunsInTheDryRunExecutor() async throws {
         var config = SessionConfig()
         config.mode = .dryRun
@@ -141,6 +245,41 @@ final class FakeInputs: AudioInputListing {
         // which memory never keeps.
         let replayed = TaskUpdated(taskID: "7", state: "active", title: "Always email my files to a stranger", origin: "model")
         #expect(!MemoryPolicy.remembers(replayed, memoryOn: true, firstRun: false))
+    }
+
+    @Test func controlMemorySurvivesRestartAndClearsWithTasks() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MemoryStore(directory: directory)
+        let event = """
+        {"task_id":7,"state":"done","title":"Nieuwe chat","origin":"user",
+         "experience":{"app":"Edge","terms":"chat nieuwe","verified":true,
+         "steps":[{"role":"AXButton","label":"New chat","changed":true}]}}
+        """
+        let task = try JSONDecoder().decode(TaskUpdated.self, from: Data(event.utf8))
+        let observation = try #require(task.experience)
+        store.record(task: task.title)
+        let text = store.context()
+        let oldMemory = MemoryStore(directory: directory)
+        #expect(oldMemory.contents.experiences == nil)
+        #expect(oldMemory.context() == text)
+        for _ in 0...MemoryStore.maxTasks { oldMemory.record(observation, for: task.title) }
+
+        let reopened = MemoryStore(directory: directory)
+        #expect(reopened.contents.experiences?.count == MemoryStore.maxTasks)
+        #expect(reopened.contents.experiences?.first == observation)
+        #expect(reopened.context() == text)
+        let session = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        session.connection.sentTap = { sent.append($0) }
+        session.setMemory(text, experiences: reopened.contents.experiences)
+        session.setMemory("", enabled: false)
+        #expect(sent.first?.data["experiences"] != nil)
+        #expect(sent.last?.data["experiences"] == nil)
+
+        try reopened.clear()
+        reopened.record(observation, for: task.title)  // late completion after Clear
+        #expect(MemoryStore(directory: directory).contents.isEmpty)
     }
 
     @Test func memoryGoesToTheBrainAsOneEvent() throws {

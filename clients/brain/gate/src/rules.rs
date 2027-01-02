@@ -6,15 +6,16 @@
 //! in `server/dispatch.py`, verdict for verdict and reason for reason
 //! (`tests/parity.rs`).
 //!
-//! Not here yet (later phases): the decider risk score, the name floor, the
-//! fast path and the rest of ordered verdicts.
+//! Of the floors under the decider score, only the Delete floor
+//! (`deletes_selection`) is here. Not here yet (later phases): the decider
+//! risk score, the name floor, the fast path and the rest of ordered verdicts.
 
 use std::collections::BTreeSet;
 
 use crate::agent::{join_continuations, starts_freefall_agent};
 use crate::deny::{
-    DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_asks,
-    windows_deny_text,
+    DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, runs_downloaded_file,
+    windows_asks, windows_deny_text,
 };
 
 /// The client's OS (session.create `platform`).
@@ -169,8 +170,20 @@ pub const SAFE_KEYS: &[&str] = &[
 ];
 pub const MODIFIER_KEYS: &[&str] = &["cmd", "control", "option", "shift", "fn"];
 pub const CHORD_MODIFIERS: &[&str] = &["cmd", "control", "option"];
+const LOCAL_MENU_PATHS: &[&str] = &[
+    "Edit > Transformations > Make Upper Case",
+    "Edit > Transformations > Make Lower Case",
+    "Edit > Transformations > Capitalize",
+    "View > Show Path Bar",
+    "View > Hide Path Bar",
+    "View > Show Status Bar",
+    "View > Hide Status Bar",
+    "Format > Make Plain Text",
+    "Format > Make Rich Text",
+];
+
 pub const CHECK_VERBS: &[&str] = &[
-    "click", "double", "drag", "type", "press", "el_press", "el_type", "open",
+    "click", "double", "drag", "type", "press", "el_press", "el_type", "open", "menu",
 ];
 pub const TEXT_VERBS: &[&str] = &["type", "el_type"];
 /// Characters that type as Return: line feed, carriage return, Enter
@@ -230,16 +243,31 @@ fn subset(combo: &[&str], keys: &BTreeSet<String>) -> bool {
 /// `press` or `hold` of Space or Return: it presses whatever has focus.
 pub fn is_focus_key(cmd: &Command) -> bool {
     match cmd.verb.as_str() {
-        "press" => cmd.keys.iter().flatten().any(|k| FOCUS_KEYS.contains(&k.as_str())),
+        "press" => {
+            let keys: Vec<&String> = cmd.keys.iter().flatten().collect();
+            keys.iter().any(|k| FOCUS_KEYS.contains(&k.as_str())) || return_chord(keys.iter().map(|k| k.as_str()))
+        }
         "hold" => cmd.key.as_deref().is_some_and(|k| FOCUS_KEYS.contains(&k)),
         _ => false,
     }
+}
+
+/// gate.py `RETURN_CHORDS`: Control+M, Control+J and Control+O submit a
+/// terminal line or a field like Return.
+pub const RETURN_CHORDS: &[&[&str]] = &[&["control", "m"], &["control", "j"], &["control", "o"]];
+
+/// gate.py `return_chord`: the keys put Return down, itself or as a
+/// RETURN_CHORDS chord, with sides folded (rightcontrol is control).
+pub fn return_chord<'a>(keys: impl IntoIterator<Item = &'a str>) -> bool {
+    let down: BTreeSet<String> = keys.into_iter().map(unside).collect();
+    down.contains("return") || RETURN_CHORDS.iter().any(|c| c.iter().all(|k| down.contains(*k)))
 }
 
 /// The rule layer of one gate (one session).
 #[derive(Debug, Clone)]
 pub struct Rules {
     pub platform: Platform,
+    pub floor: bool,
     /// "mutating" (the default) or "off" (no risk checks; deny rules stay).
     pub mode: String,
     /// Keys and buttons held by lines that ran.
@@ -250,6 +278,7 @@ impl Rules {
     pub fn new(platform: Platform) -> Rules {
         Rules {
             platform,
+            floor: false,
             mode: "mutating".into(),
             held: BTreeSet::new(),
         }
@@ -287,9 +316,22 @@ impl Rules {
 
     /// Keys held down: by earlier planned lines (`held`) and by lines that ran.
     pub fn held_keys(&self, held: &[String]) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = held.iter().chain(&self.held).map(|k| unside(k)).collect();
+        let mut out: BTreeSet<String> = held.iter().chain(&self.held).map(|k| self.key_name(k)).collect();
         out.remove("mouse");
         out
+    }
+
+    /// `SafetyGate.key_name`: the key as the combo tables name it. A brain
+    /// running on Windows spells Delete "forwarddelete" even for a Mac client
+    /// (normalize_key), so on macOS that spelling is the Mac delete key;
+    /// without this cmd+delete would pass as an unknown combo.
+    fn key_name(&self, k: &str) -> String {
+        let k = unside(k);
+        if k == "forwarddelete" && self.platform == Platform::Macos {
+            "delete".into()
+        } else {
+            k
+        }
     }
 
     pub fn mouse_held(&self, held: &[String]) -> bool {
@@ -304,7 +346,7 @@ impl Rules {
             _ => return BTreeSet::new(),
         };
         keys.extend(self.held_keys(held));
-        keys.iter().map(|k| unside(k)).collect()
+        keys.iter().map(|k| self.key_name(k)).collect()
     }
 
     fn combo(&self, keys: &BTreeSet<String>) -> Option<Verdict> {
@@ -326,16 +368,25 @@ impl Rules {
 
     /// `text_rules`: the deny and agent rules for typed text. The deny check
     /// also reads the text joined the shell's way after a backslash before a
-    /// line break (`su\` Return `do ls` is `sudo ls`).
+    /// line break (`su\` Return `do ls` is `sudo ls`). Each reading is also
+    /// checked for a downloaded file run by a later command
+    /// ([`runs_downloaded_file`]).
     pub fn text_rules(&self, text: &str) -> Option<Verdict> {
         // An engine error while joining denies, as every deny check does.
         let joined_denied = match join_continuations(text) {
-            Some(joined) => joined != text && deny_text(&normalize_for_deny(&joined)),
+            Some(joined) => {
+                joined != text && {
+                    let plain = normalize_for_deny(&joined);
+                    deny_text(&plain) || runs_downloaded_file(&plain)
+                }
+            }
             None => true,
         };
+        let plain = normalize_for_deny(text);
         // The Windows check reads the raw text: normalize_for_deny drops
         // backslashes, which are path separators on Windows.
-        if deny_text(&normalize_for_deny(text))
+        if deny_text(&plain)
+            || runs_downloaded_file(&plain)
             || joined_denied
             || (self.platform == Platform::Windows && windows_deny_text(text))
         {
@@ -364,6 +415,18 @@ impl Rules {
 
     /// Rules 1 and 2: hard deny and always-confirm, or None.
     pub fn rule_check(&self, cmd: &Command, held: &[String]) -> Option<Verdict> {
+        if cmd.verb == "menu" {
+            if self.floor
+                && self.platform == Platform::Macos
+                && LOCAL_MENU_PATHS.contains(&cmd.text.as_deref().unwrap_or(""))
+            {
+                return None;
+            }
+            return Some(Verdict::new(
+                Action::Confirm,
+                format!("menu: {}", cmd.text.as_deref().unwrap_or("")),
+            ));
+        }
         if TEXT_VERBS.contains(&cmd.verb.as_str()) {
             let text = cmd.text.as_deref().unwrap_or("");
             if let Some(v) = self.text_rules(text) {
@@ -475,6 +538,58 @@ impl Rules {
         true
     }
 
+    /// Port of `SafetyGate.floor_marks_stale` (gate.py): whether a planned line
+    /// may change the screen in a way a later Return with no named focus could
+    /// confirm. Semantic waits (`wait_for` / `wait_gone`) wait for the screen to
+    /// change and therefore always mark stale, whereas plain `wait` does not.
+    pub fn floor_marks_stale(&self, cmd: &Command, held: &[String], app: Option<&str>) -> bool {
+        let v = cmd.verb.as_str();
+        if v == "wait" {
+            return false;
+        }
+        if v == "wait_for" || v == "wait_gone" {
+            return true;
+        }
+        if app.is_some_and(|a| a.trim().eq_ignore_ascii_case("com.apple.ical")) {
+            return true;
+        }
+        if matches!(
+            v,
+            "click" | "double" | "drag" | "move" | "scroll" | "open" | "menu" | "el_press"
+        ) {
+            return true;
+        }
+        if matches!(v, "hold" | "release") && matches!(cmd.key.as_deref(), Some("mouse" | "all")) {
+            return true;
+        }
+        let keys = self.keys_down(cmd, held);
+        if return_chord(keys.iter().map(String::as_str)) {
+            return true;
+        }
+        if matches!(v, "type" | "el_type")
+            && cmd
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains('\n') || t.contains('\r'))
+        {
+            return true;
+        }
+        if matches!(v, "press" | "hold") {
+            if keys
+                .iter()
+                .any(|k| matches!(k.as_str(), "delete" | "forwarddelete" | "backspace"))
+            {
+                return true;
+            }
+            if (keys.contains("cmd") && keys.contains("return"))
+                || (keys.contains("cmd") && keys.contains("shift") && keys.contains("d"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// After a verdict that is not deny: keep track of what the line holds.
     pub fn note_ran(&mut self, cmd: &Command) {
         match (cmd.verb.as_str(), cmd.key.as_deref()) {
@@ -490,9 +605,170 @@ impl Rules {
     }
 }
 
+/// Text inputs on every client: `TEXT_INPUT_ROLES` and `TEXT_FIELD_ROLES`
+/// in gate.py (macOS AX roles; "field", "combobox", "document" and
+/// "password" from the Windows and Linux clients).
+pub const TEXT_INPUT_ROLES: &[&str] = &[
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSecureTextField",
+    "field",
+    "combobox",
+    "document",
+    "password",
+];
+pub const DELETE_KEYS: &[&str] = &["delete", "forwarddelete"];
+pub const DELETE_REASON: &str = "where Delete may delete what is selected";
+
+/// An element with keyboard focus as the Delete floor reads it: its role,
+/// subrole, `secure` flag, and how the gate describes it (`element_describe`,
+/// `row "Big sale today"`).
+#[derive(Debug, Clone, Default)]
+pub struct Focused {
+    pub role: String,
+    pub subrole: String,
+    pub secure: bool,
+    pub describe: String,
+}
+
+impl Focused {
+    /// `text_field` or a `TEXT_INPUT_ROLES` role: a password field by role,
+    /// subrole or flag (`secure_field`) included.
+    pub fn text_input(&self) -> bool {
+        let both = format!("{} {}", self.role, self.subrole).to_lowercase();
+        TEXT_INPUT_ROLES.contains(&self.role.as_str())
+            || both.contains("secure")
+            || both.contains("password")
+            || self.secure
+    }
+}
+
+/// Port of gate.py `local_focus_kind`. A candidate for a fresh macOS floor
+/// assessment, never permission to send a key. The caller supplies the
+/// dialog/layer evidence and the client's standard-window attestation.
+pub fn local_focus_kind(app: &str, focus: &Focused, in_layer: bool, standard_no_default: bool) -> &'static str {
+    let both = format!("{} {}", focus.role, focus.subrole).to_lowercase();
+    if focus.secure || both.contains("secure") || both.contains("password") || in_layer {
+        return "";
+    }
+    match (app.to_lowercase().as_str(), focus.role.as_str()) {
+        ("com.apple.textedit", "AXTextArea") => "document",
+        ("com.apple.ical", "AXTextField") => "event",
+        ("com.apple.finder", "AXTextField") if standard_no_default => "rename",
+        ("com.apple.finder", "AXSearchField") if standard_no_default => "search",
+        _ => "",
+    }
+}
+
+/// gate.py `deletes_selection`: why a line that puts down Delete or Forward
+/// Delete (`keys`, held keys included) asks whatever the score. None when it
+/// puts neither down, or when every focused element is a text input, where
+/// it erases text. Delete on a selected mail, event or note deletes it.
+pub fn deletes_selection(keys: &BTreeSet<String>, focus: &[Focused]) -> Option<String> {
+    if !keys.iter().any(|k| DELETE_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    if focus.is_empty() {
+        return Some(format!("the focused element is unknown, {DELETE_REASON}"));
+    }
+    focus
+        .iter()
+        .find(|el| !el.text_input())
+        .map(|el| format!("the focused element is {}, {DELETE_REASON}", el.describe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn focused(role: &str) -> Focused {
+        Focused {
+            role: role.into(),
+            describe: role.into(),
+            ..Focused::default()
+        }
+    }
+
+    fn keys(ks: &[&str]) -> BTreeSet<String> {
+        ks.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn local_focus_candidates_match_python() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/local_focus.json")).unwrap();
+        for row in cases.as_array().unwrap() {
+            let mut field = focused(row[1].as_str().unwrap());
+            field.secure = row[2].as_bool().unwrap();
+            let kind = local_focus_kind(
+                row[0].as_str().unwrap(),
+                &field,
+                row[3].as_bool().unwrap(),
+                row[4].as_bool().unwrap(),
+            );
+            assert_eq!(kind, row[5].as_str().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn delete_outside_a_text_input_asks() {
+        let row = Focused {
+            role: "AXRow".into(),
+            describe: "row \"Big sale today\"".into(),
+            ..Focused::default()
+        };
+        assert_eq!(
+            deletes_selection(&keys(&["delete"]), &[row]).as_deref(),
+            Some("the focused element is row \"Big sale today\", where Delete may delete what is selected")
+        );
+        assert_eq!(
+            deletes_selection(&keys(&["forwarddelete"]), &[]).as_deref(),
+            Some("the focused element is unknown, where Delete may delete what is selected")
+        );
+        let mixed = [focused("AXTextField"), focused("AXList")];
+        assert!(deletes_selection(&keys(&["delete"]), &mixed).is_some());
+    }
+
+    #[test]
+    fn backspace_in_a_text_input_runs() {
+        for role in TEXT_INPUT_ROLES {
+            assert_eq!(deletes_selection(&keys(&["delete"]), &[focused(role)]), None, "{role}");
+        }
+        let secure = Focused {
+            role: "AXGroup".into(),
+            secure: true,
+            ..Focused::default()
+        };
+        assert_eq!(deletes_selection(&keys(&["forwarddelete", "shift"]), &[secure]), None);
+        assert_eq!(deletes_selection(&keys(&["down"]), &[]), None);
+    }
+
+    #[test]
+    fn only_exact_local_menus_skip_the_mac_floor_rule() {
+        for platform in [Platform::Macos, Platform::Windows, Platform::Linux] {
+            let mut rules = Rules::new(platform);
+            for &path in
+                LOCAL_MENU_PATHS
+                    .iter()
+                    .chain(&["File > Close", "View > Show Path Bar > Send", "View > show Path Bar"])
+            {
+                let cmd = Command {
+                    verb: "menu".into(),
+                    text: Some(path.into()),
+                    ..Command::default()
+                };
+                rules.floor = false;
+                assert!(rules.rule_check(&cmd, &[]).is_some());
+                rules.floor = true;
+                assert_eq!(
+                    rules.rule_check(&cmd, &[]).is_none(),
+                    platform == Platform::Macos && LOCAL_MENU_PATHS.contains(&path)
+                );
+            }
+        }
+    }
 
     fn press(keys: &[&str]) -> Command {
         Command {
@@ -525,6 +801,25 @@ mod tests {
                 .rule_check(&press(&["cmd", "r"]), &[])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn control_m_j_and_o_are_focus_keys_like_return() {
+        for keys in [
+            &["control", "m"][..],
+            &["control", "j"],
+            &["control", "o"],
+            &["rightcontrol", "j"],
+            &["return"],
+            &["shift", "return"],
+        ] {
+            assert!(is_focus_key(&press(keys)), "{keys:?}");
+        }
+        for keys in [&["control", "k"][..], &["cmd", "m"], &["m"], &["o"], &["option", "j"]] {
+            assert!(!is_focus_key(&press(keys)), "{keys:?}");
+        }
+        assert!(return_chord(["control", "m"]));
+        assert!(!return_chord(["control"]));
     }
 
     #[test]
@@ -685,6 +980,32 @@ mod tests {
             ..Command::default()
         });
         assert!(r.held.is_empty());
+    }
+
+    #[test]
+    fn a_windows_brains_forward_delete_is_the_mac_delete_key() {
+        // A brain on Windows reads "delete" as forwarddelete (public #511).
+        let mac = Rules::new(Platform::Macos);
+        for keys in [
+            &["cmd", "forwarddelete"][..],
+            &["rightcmd", "shift", "forwarddelete"],
+            &["cmd", "option", "forwarddelete"],
+        ] {
+            let v = mac.rule_check(&press(keys), &[]).unwrap();
+            assert_eq!(v.action, Action::Confirm, "{keys:?}");
+            assert!(v.reason.starts_with("deletes: "), "{keys:?}: {}", v.reason);
+        }
+        let held = ["cmd".to_string()];
+        assert_eq!(
+            mac.rule_check(&press(&["forwarddelete"]), &held).unwrap().reason,
+            "deletes: cmd+delete"
+        );
+        let win = Rules::new(Platform::Windows);
+        assert_eq!(
+            win.rule_check(&press(&["shift", "forwarddelete"]), &[]).unwrap().action,
+            Action::Confirm
+        );
+        assert!(win.rule_check(&press(&["forwarddelete"]), &[]).is_none());
     }
 
     #[test]
@@ -856,5 +1177,35 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn menu_close_marks_floor_stale() {
+        let cmd = Command {
+            verb: "menu".into(),
+            text: Some("File > Close".into()),
+            ..Command::default()
+        };
+        assert!(Rules::new(Platform::Macos).floor_marks_stale(&cmd, &[], Some("com.apple.TextEdit")));
+    }
+
+    #[test]
+    fn semantic_wait_marks_floor_stale_and_needs_no_risk_check() {
+        let mac = Rules::new(Platform::Macos);
+        for verb in ["wait_for", "wait_gone"] {
+            let c = Command {
+                verb: verb.into(),
+                text: Some("Saved".into()),
+                ..Command::default()
+            };
+            assert!(mac.rule_check(&c, &[]).is_none());
+            assert!(!mac.needs_risk_check(&c, &[]));
+            assert!(mac.floor_marks_stale(&c, &[], Some("com.apple.TextEdit")));
+        }
+        let plain_wait = Command {
+            verb: "wait".into(),
+            ..Command::default()
+        };
+        assert!(!mac.floor_marks_stale(&plain_wait, &[], Some("com.apple.TextEdit")));
     }
 }

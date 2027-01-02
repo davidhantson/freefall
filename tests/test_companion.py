@@ -5,7 +5,9 @@ provider, dry run, no real input."""
 import asyncio
 import json
 
+from freefall.brain.loop import Brain
 from freefall.providers.fake import FakeProvider
+from freefall.server.dispatch import FRONT_STALE_S
 from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_text, memory_hint
 
 from test_server import ack, client, send, until
@@ -114,7 +116,20 @@ def test_insert_dangerous_text_is_blocked_by_the_gate():
 def test_insert_waits_for_the_user_when_the_gate_asks(monkeypatch):
     from freefall.safety.gate import SafetyGate, Verdict
 
-    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):
+    async def risky(
+        self,
+        cmd,
+        frame=None,
+        context="",
+        under="",
+        targets=(),
+        held=(),
+        app=None,
+        screen=(),
+        blind="",
+        focus=(),
+        request=None,
+    ):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
 
     monkeypatch.setattr(SafetyGate, "assess", risky)
@@ -182,7 +197,6 @@ def test_only_user_started_tasks_are_marked_for_memory(monkeypatch):
 
 
 def test_memory_stays_out_of_run_logs(monkeypatch):
-    from freefall.brain.loop import Brain
 
     planner = FakeProvider(script='done "ok"\n')
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
@@ -238,6 +252,11 @@ def test_private_mode_insert_types_only_into_the_shared_app():
             assert s.job is None or s.job.done()
             # The shared app is frontmost: it goes through the gate and down as usual.
             # A text field has focus (the spaces in the answer press nothing).
+            # The first report naming the new front app may carry the read of
+            # the app before, so focus counts on the next one, FRONT_STALE_S
+            # after the change (tests/test_stale_app_focus.py).
+            await send(ws, "client.state", **dict(FIELD_FOCUS, frontmost_app="Notes"))
+            await asyncio.sleep(FRONT_STALE_S + 0.05)
             await send(ws, "client.state", **dict(FIELD_FOCUS, frontmost_app="Notes"))
             await send(ws, "answer.insert", text="Meet at 3 pm.")
             c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -251,6 +270,10 @@ def test_private_mode_insert_types_only_into_the_shared_app():
             s.mode = "background"
             await asyncio.sleep(1.25)
             focus = dict(FIELD_FOCUS["ax_focus"], after_cmd=c["cmd_id"])
+            # Notes leaves the front (null again): as above, focus counts on
+            # the report FRONT_STALE_S after that change.
+            await send(ws, "client.state", **dict(FIELD_FOCUS, ax_focus=focus))
+            await asyncio.sleep(FRONT_STALE_S + 0.05)
             await send(ws, "client.state", **dict(FIELD_FOCUS, ax_focus=focus))
             await send(ws, "answer.insert", text="Meet at 4 pm.")
             c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -325,6 +348,33 @@ def test_reactivation_keeps_the_original_origin(monkeypatch):
             assert {d["origin"] for d in seen if d["title"] == mine.title} == {"user"}
 
     asyncio.run(run())
+
+
+def test_reactivation_keeps_whether_the_task_was_typed(monkeypatch):
+    # Grounding skips long typed tasks only (#1953). Starting one again from
+    # the task list must not make it look spoken, nor a spoken one typed.
+    typed = []
+    run_brain = Brain.run
+
+    async def record(self, task, **kw):
+        typed.append((task, self.typed_task))
+        return await run_brain(self, task, **kw)
+
+    monkeypatch.setattr(Brain, "run", record)
+    planner = FakeProvider(script=['done "ok"\n'] * 4)
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            for title, source in (("summarize this page", {}), ("describe this chart", {"spoken": True})):
+                await send(ws, "input.text.append", text=title, **source)
+                await updates_until(ws, title, "done")
+                task = next(t for t in s.tasks.list() if t.title == title)
+                await send(ws, "task.activate", task_id=task.id)
+                await updates_until(ws, title, "done")
+
+    asyncio.run(run())
+    assert typed == [("summarize this page", True)] * 2 + [("describe this chart", False)] * 2
 
 
 def test_insert_limit_matches_the_app():

@@ -2,11 +2,11 @@
 
 Lookup order (later wins): defaults, ~/.config/freefall/config.toml,
 ./freefall.toml, environment (FREEFALL_*), CLI flags. The
-working-directory file may not set keys, endpoints or safety settings
-(CWD_CONFIG_UNTRUSTED).
+working-directory file may set only a few settings that cannot loosen
+safety, limits or where data goes (CWD_CONFIG_ALLOWED).
 
 API keys are never stored in config. Config only names the environment
-variable that holds each key, so `secret-run exec --use NAME` style injection
+variable that holds each key, so a tool that injects keys into the environment
 works without the key touching disk.
 """
 
@@ -31,6 +31,8 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+    "open-webui": ["OPEN_WEBUI_API_KEY"],
+    "nelf": ["NELF_API_KEY"],
     # Optional Bearer key for authenticated Ollama-compatible gateways (stock
     # local Ollama runs without one; public #1276, #1283). Only Ollama's own
     # variable: a key meant for another OpenAI-compatible server never goes
@@ -38,6 +40,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "ollama": ["OLLAMA_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
+    "liquid": ["LIQUID_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
     # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
     "dexter": ["FREEFALL_DEXTER_KEY"],
@@ -59,12 +62,67 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "whisper-local": "http://127.0.0.1:8178/v1",
 }
 
+# The safety gate's profiles (Config.gate_profile; safety/gate.py).
+GATE_PROFILES = ("main", "floor")
+
+
+def gate_profile_notice(cfg) -> str | None:
+    """The line every entry point prints when the gate is not on "main":
+    serve, run and the MCP local session. None on main, whose output
+    stays as it was."""
+    profile = getattr(cfg, "gate_profile", "main")
+    if profile == "main":
+        return None
+    return f"gate profile: {profile} (asks only for sends, deletes, purchases, payments and credentials)"
+
+
 FREEFALL_ENVS = {
+    "FREEFALL_ESCALATE_MODEL": "escalate_model",
+    "FREEFALL_PLANNER_TOOLS": "planner_tools",
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
+    "FREEFALL_GATE_PROFILE": "gate_profile",
 }
+
+# Where Windows keeps the environment variables new processes get: the
+# user's (Settings > Environment variables, setx) and the system's. The
+# user's value wins, as it does for a new process.
+WINDOWS_ENV_KEYS = (
+    ("HKEY_CURRENT_USER", "Environment"),
+    ("HKEY_LOCAL_MACHINE", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+)
+
+
+def windows_env_value(name: str) -> str | None:
+    """The value a process started now would get for `name` from the user's
+    or the system's environment variables on Windows; None elsewhere, or
+    when neither sets it."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    return read_windows_env(winreg, name)
+
+
+def read_windows_env(winreg, name: str) -> str | None:
+    """[windows_env_value] with the registry module passed in (tests pass a
+    stand-in)."""
+    for root, path in WINDOWS_ENV_KEYS:
+        try:
+            with winreg.OpenKey(getattr(winreg, root), path) as key:
+                value, kind = winreg.QueryValueEx(key, name)
+        except OSError:
+            continue
+        if not isinstance(value, str):
+            continue
+        if kind == winreg.REG_EXPAND_SZ:
+            value = winreg.ExpandEnvironmentStrings(value)
+        if value.strip():
+            return value
+    return None
+
 
 # A config file is a page of settings, not a data file: cap what is read so a
 # path that is a device or a runaway file cannot be pulled into memory.
@@ -74,14 +132,58 @@ CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
     CWD_CONFIG,
 ]
-# A config file in the working directory can ride along with a cloned repo.
-# It may not reroute API traffic, screen frames or voice (provider, stt,
-# live_provider, grounder, decider), pick which env vars are
-# read as keys, weaken the safety check, or choose a program to run (codex_bin).
-# The user config and an explicit --config path keep full trust; environment
-# variables still apply.
-CWD_CONFIG_UNTRUSTED = frozenset(
+# A config file in the working directory can ride along with a cloned repo,
+# so it may set only the settings in CWD_CONFIG_ALLOWED, and
+# exclude_bundle_ids only adds to the user's list (_only_adds_exclusions).
+# Every other key is ignored there with a warning: a cloned repo may not
+# reroute API traffic, screen frames or voice, pick which env vars are read
+# as keys, turn off dry run, raise the turn, time or token limits, weaken the
+# safety check, bill more per turn, make the brain act on older frames, or
+# choose a program to run. A setting added to Config later is ignored there
+# too until it is reviewed and listed here (public #3204: dry_run and the
+# limits were missing from the old list of refused keys). The user config
+# and an explicit --config path keep full trust; environment variables and
+# flags still apply.
+CWD_CONFIG_ALLOWED = frozenset(
     {
+        # Hides more apps from capture, never fewer.
+        "exclude_bundle_ids",
+        # How speech is heard and when the live model answers.
+        "stt_language",
+        "live_silence_ms",
+        # Frames kept in memory and how a kept frame is encoded: neither
+        # changes what is sent per turn or which frame a step reads.
+        "ring_size",
+        "jpeg_quality",
+    }
+)
+# Settings known to be refused from the working directory, with the reason
+# each one matters. Anything not in CWD_CONFIG_ALLOWED is refused as well
+# (CWD_CONFIG_UNTRUSTED below is every other key).
+_CWD_CONFIG_REFUSED = frozenset(
+    {
+        # Dry run, and how far one task may go (public #3204).
+        "dry_run",
+        "max_turns",
+        "max_seconds",
+        "max_tokens",
+        "pointer_max_seconds",
+        "pointer_max_presses",
+        # More frames or larger frames per turn send more of the screen and
+        # bill more; a shorter wait or a slower or deafer capture makes a step
+        # act on an older frame.
+        "frames_per_turn",
+        "max_edge",
+        "fps",
+        "change_threshold",
+        "heartbeat_s",
+        "app_response_timeout_s",
+        "coordinate_space",
+        # More reasoning or more transcription calls bill more.
+        "codex_effort",
+        "ollama",
+        "partial_every_s",
+        "voice_hangover",
         "base_urls",
         "keys",
         "key_envs",
@@ -95,6 +197,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        # "floor" drops every ask but sends, deletes, purchases, payments
+        # and credentials.
+        "gate_profile",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -103,8 +208,15 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
+        "escalate_model",
+        "planner_tools",
         "stt",
         "stt_early",
+        "local_voice_enabled",
+        "local_voice_stream_url",
+        "local_voice_normalize",
+        "local_voice_hotwords",
+        "local_voice_turn_model_dir",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -123,6 +235,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        "planner_profile",
+        "planner_high_max_tokens",
+        "ax_fast_path",
     }
 )
 
@@ -142,6 +257,34 @@ def _is_loopback(host: str | None) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip.is_loopback
+
+
+# The local-network ranges of the app's brain-URL rules (BrainLaunch.hostKind):
+# RFC 1918, IPv4 link-local, IPv6 unique-local and link-local.
+_LAN_NETS = tuple(
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10")
+)
+
+
+def host_kind(host: str | None) -> str:
+    """ "loopback", "lan" or "remote", by the same rules as the app's brain URL
+    (BrainLaunch.hostKind): loopback is `_is_loopback`; LAN is a private,
+    link-local or unique-local address literal, or a `NAME.local` name. Any
+    other name may resolve anywhere, so it is remote, as are 0.0.0.0 and ::."""
+    if _is_loopback(host):
+        return "loopback"
+    name = (host or "").strip("[]").lower().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        label = name.removesuffix(".local")
+        if name.endswith(".local") and label and all(c.isascii() and (c.isalnum() or c in "-.") for c in label):
+            return "lan"
+        return "remote"
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return "lan" if any(ip in n for n in _LAN_NETS) else "remote"
 
 
 def ws_proxy(url: str) -> bool | None:
@@ -185,7 +328,9 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
-    provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
+    escalate_model: str = ""
+    planner_tools: str = "off"
+    provider: str = "openrouter:openai/gpt-6.1-terra"  # default v0.4.0 planner (first_model.default_spec)
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
 
@@ -193,7 +338,7 @@ class Config:
     max_edge: int = 1280
     fps: float = 4.0
     jpeg_quality: int = 70
-    change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
+    change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail; 4x this for one 4x4 cell
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
@@ -209,6 +354,17 @@ class Config:
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    # press "Name" (docs/named-press.md): a control the planner names, pressed
+    # when it appears after an earlier line of the same reply. Gated as press #N.
+    named_press: bool = True
+    # Per-step verify (see the brain/readback.py docstring): read each
+    # planned line back after it runs, and end a reply at a click or press
+    # that did nothing. Unset (None): on for a macOS client, off for Windows
+    # and Linux (read_back_flags). FREEFALL_READ_BACK=1 or 0, or
+    # read_back = true or false in the file, sets it for every platform;
+    # FREEFALL_READ_BACK_STOP_ON_CHANGE likewise.
+    read_back: bool | None = None
+    read_back_stop_on_change: bool | None = None
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
@@ -225,6 +381,14 @@ class Config:
     # that started this brain can turn it off per session (session.create
     # `confirmations: false`); other clients can only turn it on.
     confirmations: bool = True
+    # Which asks the safety gate keeps (docs/safety.md, "Gate profiles").
+    # "main": every ask as documented. "floor": only sends, deletes,
+    # purchases and payments, and credentials ask (the product rule of 15 Dec 2026); the
+    # blind-click, unknown-focus, line-break, Return-in-field, quit or close
+    # and risk-score asks are dropped and the risk decider is not called.
+    # Deny rules, system and permission refusals and every focus guard stay.
+    # A config file in the working directory cannot set it.
+    gate_profile: str = "main"
     # Providers and deciders an MCP caller (freefall_run_task) or the client's
     # live.start may choose besides `provider`, `decider` and `live_provider`
     # (safety/egress.py). Local ones are always allowed. An entry without a
@@ -262,6 +426,16 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
+    # Hands-free end of speech (run --voice, audio/vad.py): "adaptive" waits
+    # 500 ms plus 800 ms per second already spoken, up to 2.5 s; "fixed"
+    # ends after 500 ms of silence, as before.
+    voice_hangover: str = "adaptive"
+    # Opt-in continuous conversation with the configured STT and planner.
+    local_voice_enabled: bool = False
+    local_voice_stream_url: str = ""  # optional native PCM WebSocket, no key in config
+    local_voice_normalize: bool = False  # combine independent final STT hypotheses via the planner
+    local_voice_hotwords: str = ""  # comma separated optional streaming speech hints
+    local_voice_turn_model_dir: str = ""  # local Silero and Smart Turn ONNX assets
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
@@ -282,8 +456,16 @@ class Config:
     # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
     # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
     # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it.
+    # not sent. OpenRouter, DeepSeek and Vercel never send it. One of
+    # REASONING_EFFORTS; anything else is a config error at load time.
     reasoning_effort: str = ""
+    # Ebi planner only: high reasons on the first observation and on recovery;
+    # fast keeps execution effort throughout (low for Glimmer).
+    planner_profile: str = "high"
+    planner_high_max_tokens: int = 8192
+    # Compare AX-only and vision planning with the same model. Desktop tables
+    # must already be provided by the native target-app client.
+    ax_fast_path: bool = False
 
     # storage
     runs_dir: str = "runs"
@@ -319,6 +501,22 @@ class Config:
         """Name of the env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
             if os.environ.get(name):
+                return name
+        return None
+
+    def reload_windows_key(self, vendor: str) -> str | None:
+        """Windows: take a key for `vendor` that was set in the user's or the
+        system's environment variables after this brain started (Settings,
+        setx). Windows gives those only to processes started later, so a
+        brain the Start menu or a terminal started before kept reporting the
+        key missing after the user had set it. Reads only the key's own
+        variable names; returns the name it took, never the value."""
+        if self.api_key(vendor) is not None:
+            return None
+        for name in self.key_envs.get(vendor, []):
+            value = windows_env_value(name)
+            if value:
+                os.environ[name] = value
                 return name
         return None
 
@@ -366,6 +564,20 @@ class Config:
         return out
 
 
+# Booleans whose unset default (None) depends on the client platform.
+PLATFORM_BOOLS = frozenset({"read_back", "read_back_stop_on_change"})
+
+
+def read_back_flags(cfg: Any, platform: str | None) -> tuple[bool, bool]:
+    """(read_back, read_back_stop_on_change) for a client on `platform`:
+    a value the file or environment set wins, else on for macOS only (the
+    one platform per-step verify was measured on for v0.4.0)."""
+    mac = platform == "macos"
+    on = getattr(cfg, "read_back", None)
+    stop = getattr(cfg, "read_back_stop_on_change", None)
+    return (mac if on is None else bool(on)), (mac if stop is None else bool(stop))
+
+
 def _checked(key: str, current: Any, value: Any) -> Any:
     """Validate one TOML value against the field it sets.
 
@@ -375,14 +587,17 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     risk >= threshold). Ints are allowed for float fields: TOML users write
     fps = 4, not 4.0.
     """
-    if isinstance(current, bool):
+    if isinstance(current, bool) or key in PLATFORM_BOOLS:
         expected, ok = "a boolean", isinstance(value, bool)
     elif isinstance(current, int):
         expected, ok = "an integer", isinstance(value, int) and not isinstance(value, bool)
     elif isinstance(current, float):
         expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ValueError(f"config {key!r} must be a finite number") from None
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):
@@ -412,7 +627,44 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+def _shown_setting(value: Any) -> str:
+    """`value` for an error message, cut short, with no key in it: a string
+    shaped like a key (16 or more key characters with a letter and a digit,
+    as redact judges a key cut short) is shown as [redacted], also inside a
+    list, since a key pasted where its variable's name belongs may have no
+    known prefix. A long name with a digit (OPENAI_API_KEY_2) is hidden too.
+    Then scrubbed like a provider error. False, numbers, blank and shorter
+    names show as they are."""
+    from .redact import _KEY_SHAPED, MARK, redact
+
+    def hidden(item: Any) -> Any:
+        return MARK if isinstance(item, str) and _KEY_SHAPED.fullmatch(item.strip()) else item
+
+    text = redact(repr([hidden(item) for item in value] if isinstance(value, list) else hidden(value)))
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def _checked_key_envs(value: Any) -> dict[str, list[str]]:
+    """[key_envs] table: provider = ["ENV_NAME", ...], the variables tried in
+    order for that provider's key; an empty list reads no key for it. Checked
+    at load (public #3426): a string was walked one letter at a time (variable
+    "X" for "XYZ"), and false or [42] loaded and broke at the first key
+    lookup. Raises ConfigError; load_config adds the file it came from."""
+    if not isinstance(value, dict):
+        raise ConfigError(f"key_envs must be a table of provider = [variable names], not {_shown_setting(value)}")
+    for vendor, envs in value.items():
+        if not isinstance(envs, list) or not all(isinstance(env, str) and env.strip() for env in envs):
+            raise ConfigError(
+                f"key_envs.{vendor} must be a list of environment variable names, not {_shown_setting(envs)}"
+            )
+    return {vendor: list(envs) for vendor, envs in value.items()}
+
+
 INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
+# Every key a config file can set that the working-directory file may not.
+CWD_CONFIG_UNTRUSTED = (
+    frozenset({f.name for f in fields(Config)} - INTERNAL_FIELDS) | {"keys"} | _CWD_CONFIG_REFUSED
+) - CWD_CONFIG_ALLOWED
 
 
 def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
@@ -433,14 +685,39 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
                 cfg.base_urls.update(value)
         elif key == "ollama":
             cfg.ollama.update(_checked_ollama(value))
+        elif key == "key_envs":
+            from .redact import remember_env
+
+            cfg.key_envs = _checked_key_envs(value)
+            # Their values are scrubbed from provider errors, as for [keys].
+            for envs in cfg.key_envs.values():
+                for env in envs:
+                    remember_env(env)
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
     return applied
 
 
+# Spellings a boolean environment variable may use, compared after strip()
+# and lower(). Anything else is an error, a blank or space-only value too:
+# "treu", "enabled" or "" read as false would turn dry_run or confirmations
+# off without a word (public #2070, #1758, #1089).
+BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
     if isinstance(current, bool):
-        return raw.lower() in {"1", "true", "yes", "on"}
+        norm = raw.strip().lower()
+        if norm in BOOL_TRUE:
+            return True
+        if norm in BOOL_FALSE:
+            return False
+        name = env or "value"
+        raise ConfigError(
+            f"{name} must be 1, true, yes or on to turn it on, or 0, false, no or off "
+            f"to turn it off (any case), got {raw!r}"
+        )
     if isinstance(current, int):
         try:
             return int(raw)
@@ -464,17 +741,46 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
     return raw
 
 
+# The reasoning_effort values OpenAI-compatible servers know: OpenAI's
+# (none, minimal, low, medium, high, xhigh), which Ollama, vLLM and LM Studio
+# take a subset of. A typo would otherwise reach the server on every turn and
+# fail there (HTTP 400) or be ignored without a word.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
 class ConfigError(ValueError):
     """A config file could not be opened or parsed."""
 
 
+def risk_threshold_error(value: float) -> str | None:
+    """Why `value` cannot be risk_threshold, or None when it can.
+
+    The decider's risk score is a fraction from 0 to 1 and the gate asks at or
+    above the threshold, so anything above 1 never asks and a threshold
+    written as a percent (60 for 60%) turned the risk check off without a word
+    (public #3415). A value outside 0 to 1 is refused, not rescaled: a silent
+    rescale would hide other mistakes too. The Rust brain refuses the same
+    values with the same words (freefall_gate::config, its parity fixture
+    clients/brain/gate/tests/fixtures/config_cases.json).
+    """
+    if math.isfinite(value) and 0 <= value <= 1:
+        return None
+    why = f"risk_threshold must be between 0 and 1, not {value!r}"
+    if math.isfinite(value) and 1 < value <= 100:
+        why += f"; it is a fraction, so use {value / 100!r} for {value!r}%"
+    return why
+
+
 def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
-    """Drop keys a working-directory config may not set, and say which."""
-    dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
+    """Keep only the keys a working-directory config may set
+    (CWD_CONFIG_ALLOWED), and say which were dropped. Unknown keys are
+    dropped too, as the other config files ignore them."""
+    dropped = [k for k in data if str(k).replace("-", "_") not in CWD_CONFIG_ALLOWED]
     if dropped:
         print(
             f"warning: ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
-            "config may not change keys, endpoints or safety checks; use the user config or --config)",
+            "config may not change keys, endpoints, dry run, limits or safety checks; use the user "
+            "config or --config)",
             file=sys.stderr,
             flush=True,
         )
@@ -546,6 +852,9 @@ def load_config(
     --app-provider`): see `_app_provider`."""
     cfg = Config()
     named: set[str] = set()
+    # Where the risk_threshold in effect came from (the last source that set
+    # it), so a refused value names the file or variable to fix.
+    threshold_from = "the built-in default"
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
     for p in paths:
         if not p.is_file():
@@ -566,8 +875,13 @@ def load_config(
             data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
             if path is None and p == CWD_CONFIG:
                 data = _only_adds_exclusions(cfg, _untrusted(data))
-            named |= _apply(cfg, data)
+            applied = _apply(cfg, data)
+            named |= applied
+            if "risk_threshold" in applied:
+                threshold_from = f"the config file {p}"
         except (OSError, ValueError) as exc:
+            if isinstance(exc, ConfigError):  # a refused setting: say which file set it
+                raise ConfigError(f"{exc} (set by the config file {p})") from exc
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)
             raise ConfigError(f"cannot read config {p}: {detail}") from exc
     for f in fields(cfg):
@@ -576,18 +890,38 @@ def load_config(
         env = f"FREEFALL_{f.name.upper()}"
         raw = os.environ.get(env)
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
-            setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw, env))
+            current = False if f.name in PLATFORM_BOOLS else getattr(cfg, f.name)
+            setattr(cfg, f.name, _coerce(current, raw, env))
             named.add(f.name)
+            if f.name == "risk_threshold":
+                threshold_from = env
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
             named.add(name)
     if overrides:
-        named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        applied = _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        named |= applied
+        if "risk_threshold" in applied:
+            threshold_from = "an override"
     if app_provider and not (overrides or {}).get("provider"):
         _app_provider(cfg, app_provider, "provider" in named)
         named.add("provider")
     cfg.named = frozenset(named)
+    # Before the finite check, so a nan threshold gets the same words as 60.
+    why = risk_threshold_error(cfg.risk_threshold)
+    if why:
+        raise ConfigError(f"{why} (set by {threshold_from})")
+    if cfg.gate_profile not in GATE_PROFILES:
+        raise ConfigError(
+            f"gate_profile must be one of {', '.join(GATE_PROFILES)}, not {cfg.gate_profile!r} "
+            "(check FREEFALL_GATE_PROFILE or the config file)"
+        )
+    # Check the effective value so a valid override can replace a TOML nan or inf.
+    for f in fields(cfg):
+        value = getattr(cfg, f.name)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ConfigError(f"config {f.name!r} must be a finite number")
     # Path("") is the current directory. Only store notes, tasks or logs
     # there if the user chose it explicitly (e.g. ".").
     if not cfg.data_dir.strip():
@@ -599,6 +933,21 @@ def load_config(
         raise ConfigError(
             f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"
         )
+    if cfg.planner_tools not in ("auto", "on", "off"):
+        raise ConfigError("planner_tools must be auto, on or off")
+    cfg.escalate_model = cfg.escalate_model.strip()
+    if cfg.escalate_model:
+        from .providers import spec_problem
+
+        if problem := spec_problem(cfg.escalate_model):
+            raise ConfigError(problem)
+        if split_spec(cfg.escalate_model)[0] == "fake":
+            raise ConfigError("A scripted planner cannot handle escalation")
+    cfg.planner_profile = cfg.planner_profile.strip().lower()
+    if cfg.planner_profile not in ("fast", "high"):
+        raise ConfigError("planner_profile must be fast or high")
+    if cfg.planner_high_max_tokens < 1:
+        raise ConfigError("planner_high_max_tokens must be positive")
     if cfg.max_turns < 0:
         raise ConfigError(
             "max_turns must be 0 (the mode's default) or more "
@@ -606,18 +955,99 @@ def load_config(
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    # Capture settings with a range: an fps of 0 or less makes the capturer
+    # sleep for its floor period, a quality outside 1-100 is silently ignored
+    # by the encoder, a max_edge below 1 shrinks every frame to a single pixel
+    # and a negative display index names no screen. Each one degraded capture
+    # without a word, so each is refused where the other bounds are checked.
+    if not (math.isfinite(cfg.fps) and cfg.fps > 0):
+        raise ConfigError(f"fps must be greater than 0, not {cfg.fps!r} (check FREEFALL_FPS or the config file)")
+    if not 1 <= cfg.jpeg_quality <= 100:
+        raise ConfigError(
+            f"jpeg_quality must be between 1 and 100, not {cfg.jpeg_quality!r} "
+            "(check FREEFALL_JPEG_QUALITY or the config file)"
+        )
+    if cfg.max_edge < 1:
+        raise ConfigError(
+            f"max_edge must be at least 1, not {cfg.max_edge!r} (check FREEFALL_MAX_EDGE or the config file)"
+        )
+    if cfg.display < 0:
+        raise ConfigError(
+            f"display must be 0 (the display under the cursor) or a display index, not {cfg.display!r} "
+            "(check FREEFALL_DISPLAY or the config file)"
+        )
+    # The change gate compares with both of these, so a negative or NaN value
+    # inverts it instead of changing a number: a NaN threshold never reports a
+    # change (a changed screen is never sent) and a NaN heartbeat never fires
+    # (the model works from a stale view). Zero is a choice: keep every frame.
+    if not (math.isfinite(cfg.change_threshold) and cfg.change_threshold >= 0):
+        raise ConfigError(
+            f"change_threshold must be 0 or more, not {cfg.change_threshold!r} "
+            "(check FREEFALL_CHANGE_THRESHOLD or the config file)"
+        )
+    if not (math.isfinite(cfg.heartbeat_s) and cfg.heartbeat_s >= 0):
+        raise ConfigError(
+            f"heartbeat_s must be 0 or more, not {cfg.heartbeat_s!r} (check FREEFALL_HEARTBEAT_S or the config file)"
+        )
+    # A timeout of zero or less does not mean "no limit", it means "expire at
+    # once": max_seconds ends every task before its first turn, and
+    # app_response_timeout_s stops waiting for the frame the app was asked to
+    # replace, so the next step acts on the old one. risk_timeout_s expiring at
+    # once sends every safety question down the timeout path.
+    if not (math.isfinite(cfg.max_seconds) and cfg.max_seconds > 0):
+        raise ConfigError(
+            f"max_seconds must be greater than 0, not {cfg.max_seconds!r} (check FREEFALL_MAX_SECONDS or the config file)"
+        )
+    if not (math.isfinite(cfg.app_response_timeout_s) and cfg.app_response_timeout_s > 0):
+        raise ConfigError(
+            f"app_response_timeout_s must be greater than 0, not {cfg.app_response_timeout_s!r} "
+            "(check FREEFALL_APP_RESPONSE_TIMEOUT_S or the config file)"
+        )
+    if not (math.isfinite(cfg.risk_timeout_s) and cfg.risk_timeout_s > 0):
+        raise ConfigError(
+            f"risk_timeout_s must be greater than 0, not {cfg.risk_timeout_s!r} "
+            "(check FREEFALL_RISK_TIMEOUT_S or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    hangover = str(cfg.voice_hangover or "adaptive").strip().lower()
+    if hangover not in ("adaptive", "fixed"):
+        raise ConfigError(
+            f"voice_hangover must be adaptive or fixed, not {cfg.voice_hangover!r} "
+            "(check FREEFALL_VOICE_HANGOVER or the config file)"
+        )
+    cfg.voice_hangover = hangover
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local
 
     cfg.kept_local = keep_local(cfg)
+    cfg.reasoning_effort = cfg.reasoning_effort.strip().lower()
+    if cfg.reasoning_effort and cfg.reasoning_effort not in REASONING_EFFORTS:
+        why = (
+            f"reasoning_effort {cfg.reasoning_effort!r} is not one of OpenAI's values "
+            f"({', '.join(REASONING_EFFORTS)}) (check FREEFALL_REASONING_EFFORT or the config file)"
+        )
+        if _effort_goes_to_openai(cfg):
+            raise ConfigError(why)
+        # Other OpenAI-compatible servers have values of their own (Groq
+        # documents `default` for Qwen 3): sent as written, the server decides.
+        print(f"warning: {why}; sending it as written to {cfg.provider}", file=sys.stderr)
     return cfg
+
+
+def _effort_goes_to_openai(cfg: Config) -> bool:
+    """True when reasoning_effort reaches OpenAI itself: the openai provider,
+    or an OpenAI-compatible one whose base URL is OpenAI's."""
+    vendor = split_spec(cfg.provider)[0]
+    if vendor == "openai":
+        return True
+    host = urlsplit(cfg.base_url_unchecked(vendor)).hostname or ""
+    return host == "openai.com" or host.endswith(".openai.com")
 
 
 def split_spec(spec: str) -> tuple[str, str]:

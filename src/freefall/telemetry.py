@@ -1,8 +1,11 @@
-"""Local-only JSONL log of timings and events. Nothing ever leaves the machine.
+"""Local JSONL log of timings and events. Opt-in OTLP exports only allowlisted timings.
 
 One file per session under `runs/`. Each line is a JSON object with `t`
 (session seconds), `type` and fields. Frames are not stored, only their
-sizes and timestamps. Typed text is stored, so treat runs/ as private.
+sizes and timestamps. Typed text is never stored: every string goes through
+typed_text.scrub, which keeps only its length and a kind
+(`[typed 12 chars: password]`). The logs still hold what you asked, what the
+model said and the names of what it acted on, so they stay owner-only.
 """
 
 from __future__ import annotations
@@ -17,32 +20,52 @@ from pathlib import Path
 from typing import Any
 
 from .clock import SessionClock
+from .redact import redact_value
+from .typed_text import scrub, scrub_obj
+from .private_dir import make_private_dir
 
 
 class Telemetry:
-    def __init__(self, runs_dir: str | Path, clock: SessionClock, session_id: str | None = None, enabled: bool = True):
+    def __init__(
+        self, runs_dir: str | Path, clock: SessionClock, session_id: str | None = None,
+        enabled: bool = True, export: bool = False,
+    ):
         self.clock = clock
         self.session_id = session_id or time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         self.enabled = enabled
         self.path: Path | None = None
         self._fh = None
+        self.trace = None
+        if export:
+            from .otel import TraceSink
+
+            self.trace = TraceSink.create(self.session_id)
         if enabled:
             d = Path(runs_dir)
-            # Typed text lands here: a new runs dir and every log are owner-only.
+            # Requests and model replies land here: a new runs dir and every log are owner-only.
             # An existing dir keeps the mode its owner gave it.
-            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            make_private_dir(d)
             self.path = d / f"{self.session_id}.jsonl"
             fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
             self._fh = os.fdopen(fd, "a", encoding="utf-8")
 
     def event(self, type_: str, **fields: Any) -> None:
+        if self.trace is not None:
+            self.trace.event(type_, fields)
         if not self._fh:
             return
-        rec = {"t": round(self.clock.now(), 4), "type": type_, **fields}
-        self._fh.write(json.dumps(rec, default=str) + "\n")
+        rec = {"t": round(self.clock.now(), 4), "type": type_, **scrub_obj(fields)}
+        # default: an object (a parsed line) is written as its scrubbed str().
+        # Backstop: no key reaches runs/, whatever a caller put in any field.
+        # Each string is scrubbed (round-tripped through JSON first, so objects
+        # are covered), and the line stays valid JSON.
+        rec = redact_value(json.loads(json.dumps(rec, default=lambda o: scrub(str(o)))))
+        self._fh.write(json.dumps(rec) + "\n")
         self._fh.flush()
 
     def close(self) -> None:
+        if self.trace is not None:
+            self.trace.close()
         if self._fh:
             self._fh.close()
             self._fh = None

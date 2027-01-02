@@ -13,6 +13,7 @@ not for the terminal.
 from __future__ import annotations
 
 import json
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +21,27 @@ from pathlib import Path
 STATUS_FILE = Path("Library/Application Support/Freefall/readiness.json")
 APP_PLACES = (Path("/Applications/Freefall.app"), Path("Applications/Freefall.app"))
 SETTINGS = "System Settings > Privacy & Security"
+DEVICE_CONTROL_PAGE = "Device Control and Data Access"
+
+
+def mac_version() -> tuple[int, int] | None:
+    """(major, minor) of this macOS, None elsewhere or when unknown."""
+    if sys.platform != "darwin":
+        return None
+    import platform
+
+    parts = platform.mac_ver()[0].split(".")
+    try:
+        return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        return None
+
+
+def opens_device_control(mac: tuple[int, int] | None) -> bool:
+    """On macOS 27.0 to 27.2 there is no Privacy & Security > Accessibility
+    row: the switch is under Device Control and Data Access (public #1582,
+    #1595)."""
+    return mac is not None and mac[0] == 27 and mac[1] < 3
 
 
 def status_path(home: Path | None = None) -> Path:
@@ -39,6 +61,9 @@ def installed_app(home: Path | None = None) -> Path | None:
 def read_status(path: Path) -> dict | None:
     """The app's last check, or None when missing or not readable as one."""
     try:
+        # A FIFO or device is not a readiness record and may block on read.
+        if not path.is_file():
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
@@ -73,8 +98,12 @@ MIC_WORDS = {
 }
 
 
-def report(status: dict | None, app: Path | None, now: float | None = None) -> tuple[list[str], list[str]]:
-    """(lines to print, fixes) for Freefall.app's own permissions."""
+def report(
+    status: dict | None, app: Path | None, now: float | None = None, mac: tuple[int, int] | None = None
+) -> tuple[list[str], list[str]]:
+    """(lines to print, fixes) for Freefall.app's own permissions. `mac` is
+    the macOS (major, minor) that picks the Settings page; None means this
+    Mac's own."""
     now = time.time() if now is None else now
     if status is None:
         if app is None:
@@ -99,10 +128,15 @@ def report(status: dict | None, app: Path | None, now: float | None = None) -> t
             f"{SETTINGS} > Screen & System Audio Recording, {tail}"
         )
     if not status["accessibility"]:
+        page = (
+            DEVICE_CONTROL_PAGE
+            if opens_device_control(mac or mac_version())
+            else "Accessibility (on macOS 27.3 and later: System & App Protection Override)"
+        )
         fixes.append(
             "Freefall.app cannot read or use other apps, so no screen is sent and nothing is clicked or typed: "
-            f"Accessibility is off for Freefall. Open {SETTINGS} > Accessibility (on macOS 27.3 and later: System & "
-            f"App Protection Override), {tail} Already on? Remove Freefall with - and add this copy with +."
+            f"Accessibility is off for Freefall. Open {SETTINGS} > {page}, {tail} "
+            "Already on? Remove Freefall with - and add this copy with +."
         )
     if status["microphone"] == "denied":
         fixes.append(

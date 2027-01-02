@@ -94,7 +94,9 @@ def test_a_report_naming_a_command_never_sent_is_ignored(monkeypatch):
 
 def test_a_report_naming_no_command_yet_counts(monkeypatch):
     lag(monkeypatch)
-    ran, asked = run(monkeypatch, [SEARCH], ['press return\ndone "x"\n'], focus=FIELD)
+    # Until the Return ran: it changes nothing on this fake screen, so the done
+    # after it is refused (public #1297) and a next turn's Return asks again.
+    ran, asked = run(monkeypatch, [SEARCH], ['press return\ndone "x"\n'], focus=FIELD, until_ran="press return")
     assert asked == [] and "press return" in ran
 
 
@@ -112,7 +114,7 @@ def test_a_click_on_a_rust_text_field_names_the_focus(monkeypatch, role):
     ran, asked = run(monkeypatch, [search], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
     assert asked == [f'press return (the focused element is {role} "Search", where Return may send)'], asked
     # A form field: the focus is named too (not unknown), and Return into it
-    # may submit, so it asks whatever the score (dev #353).
+    # may submit, so it asks whatever the score.
     name = el(3, role, "Name", 2, 50, w=60)
     ran, asked = run(monkeypatch, [name], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
     assert asked == [f'press return (the focused element is {role} "Name", where Return may send)'], asked

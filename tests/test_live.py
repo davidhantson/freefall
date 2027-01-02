@@ -21,7 +21,7 @@ from freefall.live.gemini import GeminiLiveBackend, usage_from
 from freefall.live.openai import OpenAIRealtimeBackend
 from freefall.live.openai import usage_from as oa_usage
 from freefall.live.qwen import QwenOmniBackend
-from freefall.server.session import Session
+from freefall.server.session import HEADER, Session
 from freefall.types import Frame
 
 FIXTURE = [
@@ -128,6 +128,157 @@ def test_gemini_events_parsing():
     assert kinds[-1][0] == "closed"
 
 
+def _gemini_events(msgs):
+    b = GeminiLiveBackend(api_key="k")
+    b.session = StubGeminiSession(msgs)
+
+    async def run():
+        return [e async for e in b.events()]
+
+    return asyncio.run(run())
+
+
+def _heard(msgs):
+    return [(e.text, e.final) for e in _gemini_events(msgs) if e.kind == "transcript_in"]
+
+
+def test_gemini_final_transcript_is_the_whole_utterance():
+    # Google's own transcription test (#1807): "finished" marks the last piece.
+    said = [
+        {"serverContent": {"inputTranscription": {"text": "hello", "finished": False}}},
+        {"serverContent": {"inputTranscription": {"text": " world", "finished": True}}},
+    ]
+    assert _heard(said) == [("hello", False), ("hello world", True)]
+
+
+def test_gemini_final_transcript_with_no_text_closes_the_utterance():
+    said = [
+        {"serverContent": {"inputTranscription": {"text": "open"}}},
+        {"serverContent": {"inputTranscription": {"text": " mail"}}},
+        {"serverContent": {"inputTranscription": {"finished": True}}},
+        {"serverContent": {"inputTranscription": {"finished": True}}},
+    ]
+    assert _heard(said) == [("open", False), (" mail", False), ("open mail", True)]
+
+
+def test_gemini_utterances_never_run_together():
+    said = [
+        {"serverContent": {"inputTranscription": {"text": "one", "finished": True}}},
+        {"serverContent": {"inputTranscription": {"text": "two"}}},
+        {"voiceActivity": {"type": "ACTIVITY_START"}},
+        {"serverContent": {"inputTranscription": {"text": "three", "finished": True}}},
+    ]
+    finals = [text for text, final in _heard(said) if final]
+    assert finals == ["one", "three"]
+
+
+def test_gemini_words_sent_before_turn_complete_stay_in_the_caption():
+    # Input transcription has no guaranteed ordering with the other server
+    # messages (Live API reference): talking over the model, the first words
+    # can arrive before the interrupted turn's turnComplete.
+    said = [
+        {"serverContent": {"interrupted": True}},
+        {"serverContent": {"inputTranscription": {"text": "wait,"}}},
+        {"serverContent": {"turnComplete": True}},
+        {"serverContent": {"inputTranscription": {"text": " stop", "finished": True}}},
+    ]
+    finals = [text for text, final in _heard(said) if final]
+    assert finals == ["wait, stop"]
+
+
+def _live_captions(events):
+    """(text, final) of each user caption LiveAgent sends the app for these backend events."""
+
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            for ev in events:
+                if ev.kind in ("transcript_in", "turn_complete"):
+                    await agent._on_event(ev)
+        finally:
+            await s.close()
+        return [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+
+    return [
+        (e["data"]["text"], e["data"]["final"])
+        for e in asyncio.run(run())
+        if e["type"] == "live.transcript" and e["data"]["role"] == "user"
+    ]
+
+
+def test_live_agent_shows_the_whole_gemini_caption():
+    """The last caption the Mac overlay shows keeps the first word (#1807)."""
+    said = _gemini_events(
+        [
+            {"serverContent": {"inputTranscription": {"text": "hello", "finished": False}}},
+            {"serverContent": {"inputTranscription": {"text": " world", "finished": True}}},
+        ]
+    )
+    assert _live_captions(said) == [("hello", False), ("hello world", True)]
+
+
+def test_a_new_utterance_never_shows_the_last_ones_words():
+    """A final caption ends the utterance: the next partial starts a new caption,
+    even when no ACTIVITY_START comes in between."""
+    said = _gemini_events(
+        [
+            {"serverContent": {"inputTranscription": {"text": "上句。", "finished": True}}},
+            {"serverContent": {"turnComplete": True}},
+            {"serverContent": {"inputTranscription": {"text": "下"}}},
+            {"serverContent": {"inputTranscription": {"text": "句。", "finished": True}}},
+        ]
+    )
+    assert _live_captions(said) == [("上句。", True), ("下", False), ("下句。", True)]
+
+
+def _stops(pieces):
+    """Does a full-duplex LiveAgent stop when Gemini sends these pieces, the
+    last one marked `finished`? An empty last piece is a `finished` with no text."""
+    msgs = [{"serverContent": {"inputTranscription": {"text": p}}} for p in pieces[:-1]]
+    msgs.append({"serverContent": {"inputTranscription": {"text": pieces[-1], "finished": True}}})
+    events = _gemini_events(msgs)
+
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        agent.duplex = True
+        agent._spoken_stop = AsyncMock()
+        try:
+            for ev in events:
+                if ev.kind == "transcript_in":
+                    await agent._on_event(ev)
+        finally:
+            await s.close()
+        return agent._spoken_stop.await_count == 1
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        # The final is the whole utterance; its last piece is still a stop.
+        ["wait ", "stop"],
+        ["no, ", "stop"],
+        ["I said ", "stop"],
+        ["please ", "stop"],
+        ["stop"],
+        # A stop split in two, and a `finished` with no text after it.
+        ["st", "op"],
+        ["stop", ""],
+        ["wait ", "stop", ""],
+    ],
+)
+def test_gemini_spoken_stop_checks_the_utterance_and_its_last_piece(pieces):
+    assert _stops(pieces)
+
+
+@pytest.mark.parametrize("pieces", [["stop ", "the timer"], ["open ", "mail"], ["don't stop ", "now"]])
+def test_gemini_a_request_with_stop_in_it_is_not_a_stop(pieces):
+    assert not _stops(pieces)
+
+
 @pytest.mark.parametrize("backend", [GeminiLiveBackend, OpenAIRealtimeBackend])
 def test_live_uses_system_socks_proxy(backend, monkeypatch):
     from python_socks.async_.asyncio import Proxy
@@ -215,6 +366,184 @@ def test_openai_dispatches_only_completed_function_calls():
         assert await anext(events) == LiveEvent("turn_complete")
 
     asyncio.run(run())
+
+
+def _openai_captions(messages, speak=False):
+    async def run():
+        backend = OpenAIRealtimeBackend(api_key="fixture", speak=speak)
+        # A final sentinel ends the scripted stream even when an old completion is ignored.
+        wire = [*messages, dict(type="error", error=dict(code="end"))]
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, wire)))
+        session = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(session, backend, None, None)
+        try:
+            async for event in backend.events():
+                if event.kind == "error":
+                    break
+                await agent._on_event(event)
+        finally:
+            await session.close()
+        events = [json.loads(c.args[0]) for c in session.ws.send.await_args_list]
+        return [(e["data"]["text"], e["data"]["final"]) for e in events if e["type"] == "live.transcript"]
+
+    return asyncio.run(run())
+
+
+def _reply(text, *, audio=False, item="reply"):
+    part = dict(type="output_audio", transcript=text) if audio else dict(type="output_text", text=text)
+    return dict(type="message", id=item, role="assistant", status="completed", content=[part])
+
+
+@pytest.mark.parametrize("audio", [False, True], ids=["text", "speech"])
+@pytest.mark.parametrize(
+    "partial", ["I did send it.", "", "I did not send it."], ids=["missing-word", "no-delta", "intact"]
+)
+def test_openai_final_caption_recovers_the_completed_reply(audio, partial):
+    full = "I did not send it."
+    events = [dict(type="response.created", response=dict(id="current"))]
+    if partial:
+        kind = "response.output_audio_transcript.delta" if audio else "response.output_text.delta"
+        events.append(
+            dict(type=kind, response_id="current", item_id="reply", output_index=0, content_index=0, delta=partial)
+        )
+    events.append(
+        dict(type="response.done", response=dict(id="current", status="completed", output=[_reply(full, audio=audio)]))
+    )
+    expected = [(partial, False)] if partial else []
+    assert _openai_captions(events, speak=audio) == [*expected, (full, True)]
+
+
+@pytest.mark.parametrize("status", ["cancelled", "failed", "incomplete"])
+def test_openai_part_done_is_not_proof_of_a_successful_response(status):
+    events = [
+        dict(type="response.created", response=dict(id="current")),
+        dict(type="response.output_text.done", response_id="current", text="wrong"),
+        dict(type="response.done", response=dict(id="current", status=status, output=[_reply("wrong")])),
+    ]
+    assert _openai_captions(events) == []
+
+
+def test_openai_completion_without_an_id_finishes_the_active_caption():
+    events = [
+        dict(type="response.created", response=dict(id="current")),
+        dict(type="response.done", response=dict(status="completed", output=[_reply("answer")])),
+    ]
+    assert _openai_captions(events) == [("answer", True)]
+
+
+@pytest.mark.parametrize("cancelled_id", [None, "old"])
+def test_openai_cancelled_caption_stays_partial_before_the_next_reply(cancelled_id):
+    cancelled = dict(status="cancelled", output=[_reply("discard")])
+    if cancelled_id:
+        cancelled["id"] = cancelled_id
+    events = [
+        dict(type="response.created", response=dict(id="old")),
+        dict(type="response.output_text.delta", response_id="old", delta="partial"),
+        dict(type="response.done", response=cancelled),
+        dict(type="response.created", response=dict(id="new")),
+        dict(type="response.done", response=dict(id="new", status="completed", output=[_reply("fresh")])),
+    ]
+    assert _openai_captions(events) == [("partial", False), ("fresh", True)]
+
+
+def test_openai_late_completion_cannot_finish_the_active_caption():
+    events = [
+        dict(type="response.created", response=dict(id="current")),
+        dict(
+            type="response.output_text.delta",
+            response_id="current",
+            item_id="reply",
+            output_index=1,
+            content_index=0,
+            delta="a",
+        ),
+        dict(type="response.done", response=dict(id="old", status="completed", output=[_reply("old")])),
+        dict(
+            type="response.done",
+            response=dict(id="current", status="completed", output=[_reply("other", item="other"), _reply("answer")]),
+        ),
+    ]
+    assert _openai_captions(events) == [("a", False), ("answer", True)]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        [_reply("one"), _reply("two", item="other")],
+        [dict(_reply("user"), role="user")],
+        [dict(_reply("partial"), status="incomplete")],
+        [dict(_reply("invalid"), content=[None])],
+    ],
+)
+def test_openai_does_not_guess_an_unmatched_caption(output):
+    events = [
+        dict(type="response.created", response=dict(id="current")),
+        dict(type="response.done", response=dict(id="current", status="completed", output=output)),
+    ]
+    assert _openai_captions(events) == []
+
+
+def test_openai_new_response_drops_superseded_words_and_ignores_old_cancellation():
+    events = [
+        dict(type="response.created", response=dict(id="old")),
+        dict(type="response.output_text.delta", response_id="old", delta="stale"),
+        dict(type="response.created", response=dict(id="new")),
+        dict(type="response.output_text.delta", response_id="new", delta="keep"),
+        dict(type="response.output_text.delta", response_id="old", delta="wrong"),
+        dict(type="response.done", response=dict(id="old", status="cancelled")),
+        dict(type="response.done", response=dict(id="new", status="completed", output=[])),
+    ]
+    assert _openai_captions(events) == [("stale", False), ("keep", False), ("keep", True)]
+
+
+@pytest.mark.parametrize("mismatch", [dict(item_id="other"), dict(output_index=1), dict(content_index=1)])
+def test_openai_preserves_deltas_when_the_completed_part_does_not_match(mismatch):
+    ref = dict(response_id="current", item_id="reply", output_index=0, content_index=0)
+    events = [
+        dict(type="response.created", response=dict(id="current")),
+        dict(type="response.output_text.delta", delta="keep", **(ref | mismatch)),
+        dict(type="response.done", response=dict(id="current", status="completed", output=[_reply("wrong")])),
+    ]
+    assert _openai_captions(events) == [("keep", False), ("keep", True)]
+
+
+def test_openai_stopped_reply_keeps_its_partial_caption_and_ends_the_turn():
+    # A stop or barge-in cancels the reply: its completed-looking output must not
+    # replace what was shown, and the next reply starts a fresh caption.
+    events = [
+        dict(type="response.created", response=dict(id="current")),
+        dict(
+            type="response.output_text.delta",
+            response_id="current",
+            item_id="reply",
+            output_index=0,
+            content_index=0,
+            delta="I did",
+        ),
+        dict(
+            type="response.done", response=dict(id="current", status="cancelled", output=[_reply("I did not send it.")])
+        ),
+        dict(type="response.created", response=dict(id="next")),
+        dict(
+            type="response.output_text.delta",
+            response_id="next",
+            item_id="r2",
+            output_index=0,
+            content_index=0,
+            delta="Okay",
+        ),
+        dict(type="response.done", response=dict(id="next", status="completed", output=[_reply("Okay.", item="r2")])),
+    ]
+    assert _openai_captions(events) == [("I did", False), ("Okay", False), ("Okay.", True)]
+
+
+def test_openai_done_without_an_id_still_ends_the_turn():
+    events = [
+        dict(type="response.created", response=dict(id="current")),
+        dict(type="response.output_text.delta", response_id="current", delta="hi"),
+        dict(type="response.done", response=dict(status="completed")),
+    ]
+    assert _openai_captions(events) == [("hi", False), ("hi", True)]
 
 
 def test_qwen_dispatches_on_arguments_done():
@@ -590,6 +919,87 @@ def test_frame_pacing_fast_when_speaking_slow_when_idle():
 
     idle, talking = asyncio.run(run())
     assert idle == 3.0 and talking == 1.0
+
+
+def test_live_warns_once_per_audio_backlog_and_keeps_listening():
+    async def run():
+        s, _ = local_session()
+        s.ws = AsyncMock()
+        await s.live_start()
+        agent = s.live
+        sent = []
+        entered, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def stalled_send(pcm, rate):
+            assert rate == 24000
+            if pcm == b"\x01\x00":
+                entered.set()
+                await release.wait()
+                release.clear()
+            sent.append(pcm)
+            if agent.audio_q.empty():
+                drained.set()
+
+        agent.backend.send_audio = stalled_send
+
+        def errors():
+            frames = (json.loads(c.args[0]) for c in s.ws.send.await_args_list)
+            return [e["data"] for e in frames if e["type"] == "error"]
+
+        seq = 0
+
+        async def send(sample):
+            nonlocal seq
+            seq += 1
+            await s.receive(HEADER.pack(2, 0.0, seq) + bytes([sample, 0]))
+
+        try:
+            for burst in range(2):
+                drained.clear()
+                entered.clear()
+                await send(1)
+                await asyncio.wait_for(entered.wait(), 2)
+                await send(1)  # stall again as soon as one queue slot opens
+                for _ in range(agent.audio_q.maxsize - 1):
+                    await send(2)
+                assert len(errors()) == burst
+                await send(3)
+                await send(3)
+                assert len(errors()) == burst + 1
+                assert errors()[-1] == {"code": "audio", "message": "Live lost audio. Check before retrying."}
+                entered.clear()
+                release.set()
+                await asyncio.wait_for(entered.wait(), 2)
+                await send(2)  # fills that one slot
+                await send(3)
+                assert len(errors()) == burst + 1
+                assert s.live is agent and not s.audio
+                release.set()
+                await asyncio.wait_for(drained.wait(), 2)
+            assert sent == ([b"\x01\x00"] * 2 + [b"\x02\x00"] * agent.audio_q.maxsize) * 2
+            assert agent.summary()["errors"] == ["Live audio queue full. Dropped 6 chunks."]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_summary_counts_lost_audio_without_a_client():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        agent = s.live
+        try:
+            for seq in range(agent.audio_q.maxsize):
+                s.media(HEADER.pack(2, 0.0, seq) + b"\x01\x00")
+            s.media(HEADER.pack(2, 0.0, 1000))  # no samples to lose
+            assert agent.summary()["errors"] == []
+            s.media(HEADER.pack(2, 0.0, 1001) + b"\x02\x00")
+            assert agent.summary()["errors"] == ["Live audio queue full. Dropped 1 chunk."]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
 
 
 def test_live_protocol_events_route_audio_and_stop():
@@ -979,7 +1389,20 @@ def live_confirm_session(monkeypatch):
     from freefall.safety.gate import SafetyGate, Verdict
     from freefall.server import dispatch
 
-    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):
+    async def risky(
+        self,
+        cmd,
+        frame=None,
+        context="",
+        under="",
+        targets=(),
+        held=(),
+        app=None,
+        screen=(),
+        blind="",
+        focus=(),
+        request=None,
+    ):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
 
     monkeypatch.setattr(SafetyGate, "assess", risky)
@@ -1177,6 +1600,90 @@ def test_stop_does_not_wait_long_for_a_stalled_live_tool_reply(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("provider_cancel", [False, True])
+def test_live_stop_answers_a_queued_call_unless_the_provider_cancelled_it(provider_cancel):
+    """Public #3579: `task stop` then `task status` in one provider message.
+    Stop cancelled the status call before it started, so it got no reply."""
+
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        try:
+            agent = s.live
+            agent.backend.send_tool_result = send = AsyncMock()
+            # Two calls in one provider message, with no event-loop turn between them.
+            status = LiveEvent("tool_call", call_id="status", name="task", args={"op": "status"})
+            await agent._on_event(LiveEvent("tool_call", call_id="stop", name="task", args={"op": "stop"}))
+            await agent._on_event(status)
+            if provider_cancel:
+                await agent._on_event(LiveEvent("tool_cancel", args={"ids": ["status"]}))
+            async with asyncio.timeout(5):
+                await asyncio.gather(*agent.tasks, return_exceptions=True)
+            replies = {c.args[0]: c.args[2] for c in send.await_args_list}
+            assert replies["stop"]["ok"]
+            if provider_cancel:
+                assert send.await_count == 1  # the provider cancelled it: no reply
+            else:
+                assert send.await_count == 2
+                assert replies["status"] == {"ok": False, "cancelled": True, "error": "stopped by the user"}
+                # Delivered again: the same answer, and it still never runs.
+                await agent._on_event(status)
+                assert send.await_count == 3
+                assert send.await_args.args == ("status", "task", replies["status"])
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_stop_finishes_while_a_queued_cancellation_reply_is_stalled(monkeypatch):
+    monkeypatch.setattr("freefall.server.session.LIVE_TOOL_STOP_WAIT_S", 0.1)
+
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        stalled, release = asyncio.Event(), asyncio.Event()
+        replies = asyncio.Queue()
+
+        async def send(call_id, name, result):
+            if call_id == "status":
+                stalled.set()
+                await release.wait()
+            replies.put_nowait((call_id, result))
+
+        s.live.backend.send_tool_result = send
+        try:
+            async with asyncio.timeout(3):
+                for op in ("stop", "status"):
+                    await s.live._on_event(LiveEvent("tool_call", call_id=op, name="task", args={"op": op}))
+                await stalled.wait()
+                assert await replies.get() == ("stop", {"ok": True})
+                assert not s.stopping
+                release.set()
+                await asyncio.gather(*s.live.tasks, return_exceptions=True)
+                assert replies.get_nowait() == (
+                    "status",
+                    {"ok": False, "cancelled": True, "error": "stopped by the user"},
+                )
+                assert replies.empty()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_closing_a_session_does_not_reply_to_a_queued_live_call():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        s.live.backend.send_tool_result = send = AsyncMock()
+        await s.live._on_event(LiveEvent("tool_call", call_id="status", name="task", args={"op": "status"}))
+        await s.close()
+        send.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_stop_never_leaves_the_session_busy_when_its_caller_is_cancelled():
     async def run():
         s, _ = local_session()
@@ -1345,6 +1852,7 @@ def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys)
             assert event.args == ("live.state",) and event.kwargs["on"] is False
             assert event.kwargs["provider"] == spec
             assert "GEMINI_API_KEY" in event.kwargs["error"]
+            assert event.kwargs["error"].startswith("Live needs a Gemini API key: add one in Settings > Models")
             await s.receive(json.dumps({"type": "live.start", "data": {}}))
             assert s.live is not None
         finally:
@@ -1407,3 +1915,30 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_a_target_lookup_error_keeps_the_lines_that_ran_in_done():
+    # Public #3551: a line typed, then the next lookup raised. Without the
+    # typed line in done, a retry of the rest would type it a second time.
+    async def run():
+        s, _ = local_session()
+        s.ax_query = AsyncMock(side_effect=[TimeoutError("target lookup timed out"), FIXTURE])
+        s.live_act = AsyncMock(wraps=s.live_act)
+        await s.live_start()
+        try:
+            lines = ['type "Ada"', 'click @"Search button"']
+            async with asyncio.timeout(5):
+                await s.live._tool(LiveEvent("tool_call", call_id="a", name="act", args={"lines": lines}))
+                (_, first) = s.live.backend.results[-1]
+                assert first["ok"] is False and first["done"] == ['type "Ada" (ok, simulated)'], first
+                assert "timed out" in first["error"]
+                retry = lines[len(first.get("done", [])) :]
+                await s.live._tool(LiveEvent("tool_call", call_id="b", name="act", args={"lines": retry}))
+                (_, second) = s.live.backend.results[-1]
+                assert second["ok"] is True, second
+            sent = [c.args[0][0] for c in s.live_act.await_args_list]
+            assert sent == ['type "Ada"', "click 1200 568"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())

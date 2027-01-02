@@ -3,7 +3,7 @@ rem Freefall (the Start menu entry): start the bundled brain in its own window
 rem unless one already answers, then ask for tasks and run each one with the
 rem Windows client in its default mode, dry-run: nothing is clicked or typed.
 rem No program of its own: cmd.exe runs this, and the brain runs through
-rem freefall-brain.cmd (python.exe -I -B).
+rem bin\freefall-brain.exe (pip's launcher, python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
 title Freefall
 set "HERE=%~dp0"
@@ -25,7 +25,7 @@ rem the environment from elsewhere would make the client refuse every brain.
 set "FREEFALL_OWNER_TOKEN="
 set "FREEFALL_OWNER_BRAIN="
 if not exist "%CLIENT%" goto no_client
-"%CLIENT%" --fake >nul 2>&1
+"%CLIENT%" --fake 2>nul
 set "CODE=%errorlevel%"
 if "%CODE%"=="0" goto ready
 rem 3: another Freefall's brain answers and serves only the Freefall that
@@ -34,7 +34,7 @@ if "%CODE%"=="3" goto other_freefall
 if not "%CODE%"=="1" goto client_failed
 rem No brain answers: start one, but only when its files are there. A brain
 rem that already answers needs none of them.
-set "MISSING=%HERE%freefall-brain.cmd"
+set "MISSING=%HERE%bin\freefall-brain.exe"
 if not exist "%MISSING%" goto missing
 set "MISSING=%HERE%brain\python\python.exe"
 if not exist "%MISSING%" goto missing
@@ -49,10 +49,10 @@ set "FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session"
 echo Starting the Freefall brain in its own window...
 rem --only-named-hosted: a key in the environment alone never picks a hosted
 rem safety checker or speech-to-text (as the client's own brain start).
-start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted
+start "Freefall brain" /min "%HERE%bin\freefall-brain.exe" --only-named-hosted
 for /l %%i in (1,1,60) do (
   timeout /t 1 /nobreak >nul
-  "%CLIENT%" --fake >nul 2>&1 && goto ready
+  "%CLIENT%" --fake 2>nul && goto ready
 )
 echo The brain did not answer within a minute. Open the "Freefall brain"
 echo window on the taskbar to see why.
@@ -94,7 +94,7 @@ pause
 exit /b 1
 
 :ready
-echo Freefall is ready. Esc twice stops a task.
+echo Connected to the Freefall brain. Esc twice stops a task.
 echo The brain keeps running in its own window; close that window to stop it.
 echo.
 

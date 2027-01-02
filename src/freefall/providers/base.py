@@ -23,7 +23,9 @@ Adapter conventions (all providers, including the OpenAI ones):
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -39,7 +41,20 @@ __all__ = [
     "StreamTiming",
     "ProviderError",
     "Delta",
+    "prompt_cache_key",
 ]
+
+
+def prompt_cache_key(seed: str | None = None) -> str:
+    """Stable, opaque KV-cache routing key (<= 64 ASCII chars, zero PII/secrets).
+
+    When `seed` (such as a session id) is supplied, returns a deterministic
+    SHA-256 digest prefixed with `ff-`; otherwise generates a random key for
+    one provider instance so multi-turn calls share a cache shard without ever
+    emitting raw session identifiers or user data.
+    """
+    raw = seed.encode("utf-8") if seed else os.urandom(16)
+    return "ff-" + hashlib.sha256(raw).hexdigest()[:32]
 
 
 class Delta(str):
@@ -106,7 +121,16 @@ def _status(e: BaseException) -> int | None:
     if status is None and isinstance(e, ProviderError):
         m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
         status = int(m.group(1)) if m else None
+    if status is None and (resp := _error_response(e)) is not None:
+        status = resp.status_code
     return status
+
+
+def _error_response(e: BaseException):
+    """The reply behind an httpx raise_for_status() (some deciders use it)."""
+    import httpx  # here for the same reason as in _network
+
+    return e.response if isinstance(e, httpx.HTTPStatusError) else None
 
 
 def _network(e: BaseException) -> bool:
@@ -125,6 +149,8 @@ def blip_delay(exc: BaseException) -> float | None:
     for e in _chain(exc):
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
+            if wait is None and (resp := _error_response(e)) is not None:
+                wait = parse_retry_after(resp.headers.get("retry-after"))
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
         if _network(e):
             return BLIP_WAIT_S
@@ -170,9 +196,20 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_tokens: int | None = None
+    cache_creation_tokens: int | None = None
+    # Dollars the provider itself billed for this request (OpenRouter's
+    # `usage.cost`); None when it does not say. Never estimated here.
+    cost_usd: float | None = None
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
+    first_reasoning_at: float | None = None
+    reasoning_tokens: int | None = None
+
+    def mark_reasoning(self) -> None:
+        if self.first_reasoning_at is None:
+            self.first_reasoning_at = time.monotonic()
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

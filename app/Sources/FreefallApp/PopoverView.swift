@@ -2,6 +2,86 @@ import FreefallClient
 import FreefallCore
 import SwiftUI
 
+private extension Step {
+    /// Name the action without repeating typed text, keys, targets or raw errors.
+    /// Dispatch is what the client acknowledged. The app may still ignore it.
+    var nowActionLabel: String? {
+        guard status == .done || status == .failed, let command = CommandParser.parse(line)?.command else { return nil }
+        let action: String
+        switch command {
+        case .move: action = "Pointer move"
+        case .double, .click(_, _, _, 2): action = "Double click"
+        case .click(_, _, _, 3): action = "Triple click"
+        case .click: action = "Click"
+        case .drag: action = "Drag"
+        case .scroll: action = "Scroll"
+        case .type, .typeElement: action = "Text entry"
+        case .press: action = "Key press"
+        case .pressElement: action = "Control press"
+        case .focusElement: action = "Focus request"
+        case .menu: action = "Menu press"
+        case .open: action = "Open request"
+        case .copyRegion: action = "Copy request"
+        case .hold: action = "Key hold"
+        case .release("all"): action = "Release all"
+        case .release: action = "Key release"
+        case .holdMouse: action = "Mouse button hold"
+        case .releaseMouse: action = "Mouse button release"
+        default: return nil
+        }
+        if !ok || status == .failed {
+            return failedActionLabel(action, command: command)
+        }
+        switch via {
+        case "dry-run": return "Dry run. \(action) planned"
+        // Step stores the read-back result in its formatted text. Compare the complete
+        // rendering so the user's words alone cannot introduce a confirmation warning.
+        case "pid-events" where text == Step.words(for: line, ok: true, error: nil, unconfirmed: true):
+            return "\(action) dispatched, not confirmed"
+        case "pid-events", "hid-events", "workspace", "clipboard", "ax", "ax-scroll",
+             "ax-insert", "ax-value", "ax-focus", "ax-press", "ax-confirm", "ax-select", "ax-select-all":
+            return "\(action) dispatched"
+        default: return nil
+        }
+    }
+
+    /// Preserve plain user-facing failure reasons written into `text` by
+    /// `Step.words(for:ok:error:note:via:unconfirmed:)` ("Not sent: ..." / "Failed: ..."),
+    /// and keep refusals (`via == "none"`) distinct from partial failures even
+    /// without a "Not sent" prefix, without reading raw `error` or repeating
+    /// arbitrary `text` (target names, typed text, keys).
+    private func failedActionLabel(_ action: String, command: Command) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "Not sent" { return "\(action) failed. Not sent" }
+        if trimmed.hasPrefix("Not sent: ") {
+            let reason = trimmed.dropFirst("Not sent: ".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !reason.isEmpty, !leaksTypedText(reason, for: command) {
+                return "\(action) failed. Not sent: \(reason)"
+            }
+            return "\(action) failed. Not sent"
+        }
+        if trimmed.hasPrefix("Failed: ") {
+            let reason = trimmed.dropFirst("Failed: ".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !reason.isEmpty, !leaksTypedText(reason, for: command) {
+                return via == "none" ? "\(action) failed. Not sent: \(reason)" : "\(action) failed: \(reason)"
+            }
+        }
+        return via == "none" ? "\(action) failed. Not sent" : "\(action) failed"
+    }
+
+    /// Guard against a live (unpersisted) typing error quoting what was typed.
+    private func leaksTypedText(_ reason: String, for command: Command) -> Bool {
+        let typed: String
+        switch command {
+        case .type(let value), .typeElement(_, let value): typed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        default: return false
+        }
+        guard !typed.isEmpty else { return false }
+        if typed.count >= 3 { return reason.localizedCaseInsensitiveContains(typed) }
+        return reason.localizedCaseInsensitiveContains("\"\(typed)\"")
+    }
+}
+
 /// Menu-bar popover: ask, pick a mode, watch the steps. Width 360.
 struct PopoverView: View {
     @ObservedObject var state: AppState
@@ -36,8 +116,20 @@ struct PopoverView: View {
             if let offer = state.modelOffer {
                 modelOffer(offer).padding(.horizontal, 14).padding(.bottom, 10)
             }
+            if state.firstTaskPending {
+                firstTask.padding(.horizontal, 14).padding(.bottom, 10)
+            }
             askField.padding(.horizontal, 14)
             talkHint.padding(.horizontal, 14).padding(.top, 6)
+            if !state.spokenTranscript.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(state.transcriptFinal ? "Transcript" : "Listening…").font(T.caption).foregroundStyle(P.ink2)
+                    Text(state.spokenTranscript).font(T.body).foregroundStyle(P.ink)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10).background(RoundedRectangle(cornerRadius: Theme.Radius.field).fill(P.surfaceSunken))
+                    .padding(.horizontal, 14).padding(.top, 8)
+            }
             if let note = state.talkMovedNote ?? state.shortcutNote {
                 shortcutNotice(note, dismissable: state.talkMovedNote != nil).padding(.horizontal, 14).padding(.top, 6)
             }
@@ -62,7 +154,11 @@ struct PopoverView: View {
         .frame(width: 360)
         .frame(maxHeight: maximumHeight)
         .fixedSize(horizontal: false, vertical: true)
-        .background(P.surface.opacity(Theme.Accessibility.reduceTransparency ? 1 : 0))
+        .background(P.surface)
+        // Typing goes to the ask field when the box opens, not to a button
+        // (a space pressed the gear); CommandBoxFocus does it in AppKit too.
+        .defaultFocus($askFocused, true)
+        .onAppear { askFocused = true }
     }
 
     private var activity: some View {
@@ -132,11 +228,73 @@ struct PopoverView: View {
         .onAppear { if state.chatgptSignIn == .unchecked { state.checkChatGPTPlan() } }
     }
 
+    /// Right after setup until the first task: how to start one, in one line,
+    /// with Start for what is typed below and one sample task (FirstTask).
+    var firstTask: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(FirstTask.line(open: state.workingOpenShortcut?.display, talk: state.companion.talk.display))
+                .font(T.body).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true)
+            if let fix = state.firstTaskFix {
+                // Refused for a missing permission: which one, and the one button for its page.
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(P.hold)
+                    Text(fix.line).font(T.callout).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+                Button(fix.button) {
+                    PermissionsModel.open(fix.pane) { outcome in
+                        state.firstTaskAlertWaiting = outcome == .answerOpenAlertFirst
+                        // The box floats above other windows and would cover the alert it just brought forward.
+                        if outcome == .answerOpenAlertFirst { state.closeCommandBox() }
+                    }
+                }
+                .buttonStyle(PrimaryButton())
+                if state.firstTaskAlertWaiting {
+                    Text(PermissionPrompt.answerOpenAlert).font(T.callout).foregroundStyle(P.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 10) {
+                Button("Start") { state.ask(state.draft) }
+                    .buttonStyle(PrimaryButton())
+                    .disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Starts what you typed below. Return does the same.")
+                Button(FirstTask.sampleTitle) { state.runSampleTask() }
+                    .buttonStyle(SecondaryButton())
+                    .help("A first task: opens Calculator, through the same safety checks and mode as any task.")
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(P.canopy.opacity(0.6), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("First task")
+    }
+
     /// What streams, and to whom, while connected.
     var sending: some View {
         HStack(spacing: 6) {
             Circle().fill(P.canopy).frame(width: 6, height: 6)
-            Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    if state.captureMode == .screen && state.menuBarActivity.isActive && !state.onlyVoiceLeaves {
+                        Text(ActivityIndicator.wholeScreenBadge)
+                            .font(T.caption.weight(.semibold))
+                            .foregroundStyle(P.canopy)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(P.canopy.opacity(0.14)))
+                            .help(ActivityIndicator.wholeScreenAccessibilityLabel)
+                    }
+                    Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+                }
+                if let remote = state.connectedRemoteNote {
+                    Text(remote).font(T.callout).foregroundStyle(P.ink).lineLimit(2)
+                }
+            }
             Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
@@ -173,7 +331,7 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(state.listening ? "Stop listening" : "Talk")
-            .help("Talk: hold \(state.companion.talk.display)")
+            .help("Record one spoken request")
             TextField("Ask Freefall to do something", text: $state.draft)
                 .textFieldStyle(.plain)
                 .font(T.body)
@@ -192,15 +350,16 @@ struct PopoverView: View {
     /// shortcut that already existed), plus the instant commands.
     var talkHint: some View {
         HStack(spacing: 6) {
-            Text("Hold").font(T.caption).foregroundStyle(P.ink2)
+            Text(state.usesLocalVoice ? "Press" : "Hold").font(T.caption).foregroundStyle(P.ink2)
             Keycap(text: state.companion.talk.display)
-            Text("to talk from any app").font(T.caption).foregroundStyle(P.ink2)
+            Text(state.usesLocalVoice ? "to toggle local voice" : "to talk from any app").font(T.caption).foregroundStyle(P.ink2)
             Spacer(minLength: 4)
             Text("Instant: \u{201C}scroll down\u{201D}").font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
                 .help("Instant commands need no model: " + Freefall.instantExamples.joined(separator: ", "))
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Talk shortcut: hold \(state.companion.talk.words), from any app")
+        .accessibilityLabel(state.usesLocalVoice ? "Toggle local voice: \(state.companion.talk.words), from any app"
+                                                   : "Talk shortcut: hold \(state.companion.talk.words), from any app")
     }
 
     /// Under the talk hint: the shortcut was changed for this Mac, or the
@@ -235,21 +394,29 @@ struct PopoverView: View {
         HStack(spacing: 8) {
             Circle().fill(state.live ? P.canopy : P.ink3).frame(width: 6, height: 6)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Live").font(T.label).foregroundStyle(P.ink)
-                Text(state.live ? (state.liveDetail ?? "Listening and watching") : "Talk while it watches and acts")
-                    .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                Text(state.usesLocalVoice ? "Local voice" : "Live").font(T.label).foregroundStyle(P.ink)
+                if !state.live, let error = state.liveError {
+                    // Why Live did not start or stopped (a missing key, a dead proxy, a closed session), kept after it switched off.
+                    Text(error).font(T.caption).foregroundStyle(P.cutawayInk)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                } else {
+                    Text(state.usesLocalVoice
+                         ? (state.live ? "Listening for your next request" : "Uses your configured speech and planner")
+                         : (state.live ? (state.liveDetail ?? "Listening and watching") : "Talk while it watches and acts"))
+                        .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                }
             }
             Spacer()
             Toggle("", isOn: Binding(get: { state.live }, set: { state.setLive($0) }))
                 .toggleStyle(.switch).controlSize(.small).labelsHidden()
-                .accessibilityLabel("Live mode")
+                .accessibilityLabel(state.usesLocalVoice ? "Local voice mode" : "Live mode")
         }
     }
 
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
-            ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
+            ModeSegments(mode: state.modePick, driveAllowed: state.driveConsent)
             Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
                  ? "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
                  : state.mode.note).font(T.callout).foregroundStyle(P.ink2)
@@ -321,20 +488,25 @@ struct PopoverView: View {
     }
 
     func stepRow(_ s: Step, time: Double) -> some View {
-        HStack(spacing: 8) {
+        let result = s.nowActionLabel
+        let duration = "\(String(format: "%.1f", s.totalMs / 1000)) seconds"
+        return HStack(spacing: 8) {
             StepGlyph(status: s.status, time: time).background(Circle().fill(P.surfaceSunken))
             Text(s.text).font(s.status == .active || s.status == .waiting ? T.headline : T.body)
                 .foregroundStyle(s.status == .todo ? P.ink3 : P.ink).lineLimit(1)
+                .accessibilityLabel(result ?? s.text)
+                .help(s.error ?? "")  // the client's whole reason when the words are cut short
             Spacer()
             if s.status == .waiting {
-                Text("in \(state.countdown) s").font(T.mono).foregroundStyle(P.hold)
+                Text("in \(state.countdown) s").font(T.mono).foregroundStyle(P.holdInk)
             } else if s.totalMs > 0 {
                 Text(String(format: "%.1f s", s.totalMs / 1000)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
+                    .accessibilityHidden(result != nil)  // already in the row's value
             }
         }
         .frame(height: 24)
         .accessibilityElement(children: .combine)
-        .accessibilityValue("\(s.status.rawValue), \(String(format: "%.1f", s.totalMs / 1000)) seconds")
+        .accessibilityValue(result == nil ? "\(s.status.rawValue), \(duration)" : duration)
     }
 
     var recent: some View {
@@ -345,7 +517,7 @@ struct PopoverView: View {
             }
             ForEach(state.recent) { t in
                 HStack(spacing: 8) {
-                    StepGlyph(status: t.landed ? .done : .failed)
+                    StepGlyph(status: t.historyStatus.glyph)
                     Text(t.title).font(T.body).foregroundStyle(P.ink).lineLimit(1).truncationMode(.middle)
                     Spacer()
                     Text(formatDuration(t.duration)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
@@ -353,6 +525,7 @@ struct PopoverView: View {
                 }
                 .frame(height: 26)
                 .accessibilityElement(children: .combine)
+                .accessibilityValue(t.historyStatus.label)
             }
         }
     }

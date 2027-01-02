@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freefall"
-version = "0.3.0"
+version = "0.6.0"
 description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, with an experimental Windows CLI"
 readme = "README.md"
 license = { text = "MIT" }
@@ -75,6 +75,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Explicit Ebi OTLP export; no collector or auto-instrumentation.
+observability = ["opentelemetry-sdk==1.45.2", "opentelemetry-exporter-otlp-proto-http==1.45.2"]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the
@@ -113,6 +115,7 @@ freefall = ["tested_models.json", "update_keys.json", "model_picks.json"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["real_warm: the test calls providers._http.warm itself (conftest stubs it everywhere else)"]
 
 # CI gate (make ci, docs in CONTRIBUTING.md). Ruff runs on every Python file in
 # the repo; files ignored by git are skipped.

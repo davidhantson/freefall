@@ -43,14 +43,19 @@ public struct CompanionNotice: Equatable, Sendable {
         let lower = msg.lowercased()
         let short: String
         switch code {
+        case "missing_key":
+            short = "Add an API key in Settings > Models"
         case "timeout":
             short = "Took too long, so I stopped"
         case "stuck":
-            short = "Stuck on the same step, so I stopped"
+            // The brain's stuck_reason for the same text typed again (public #1313).
+            short = lower.contains("same text was typed") ? "Typed the same text again, so I stopped" : "Stuck on the same step, so I stopped"
         case "max_turns":
             short = "Ran out of steps before finishing"
         case "unverified":
-            short = "Done, but I could not confirm it"
+            short = "Done, but I couldn't confirm it on screen"
+        case "no_effect":
+            short = "Nothing changed, so it is not done"
         case "instant":
             short = "That command did not run"
         case "insert":
@@ -59,8 +64,12 @@ public struct CompanionNotice: Equatable, Sendable {
             short = "Another agent is acting"
         case "acting_lock":
             short = "Cannot create the acting lock"
-        case "audio", "audio_busy", "audio_empty":
-            short = "I could not hear that"
+        case "audio_busy":
+            short = "Still working on the previous request"
+        case "audio_empty":
+            short = "No microphone audio received"
+        case "audio":
+            short = lower.contains("no speech") ? "I could not hear that" : "Speech recognition failed"
         case "capture_start":
             short = "Screen capture stopped"
         default:
@@ -113,9 +122,19 @@ public struct CompanionNotice: Equatable, Sendable {
     }
 
     /// Back after a lost connection.
-    public static let reconnected = CompanionNotice(
-        short: "Back online",
-        full: "Freefall is connected to the brain again. A task that was running when the connection dropped was stopped; ask again to run it.")
+    public static let reconnected = backOnline(after: "")
+
+    /// Back after a lost connection, saying why it dropped (public #3540):
+    /// `reason` is the drop reason the reconnecting notice showed (the close
+    /// code and reason, or the network error), on one line. Never task,
+    /// typed or screen text: the app has none in it.
+    public static func backOnline(after reason: String) -> CompanionNotice {
+        let why = fit(reason, limit: 160)
+        return CompanionNotice(
+            short: "Back online",
+            full: "Freefall is connected to the brain again" + (why.isEmpty ? "" : " (it dropped: \(why))")
+                + ". A task that was running when the connection dropped was stopped; ask again to run it.")
+    }
 
     /// Every try failed: the user decides what next.
     public static func gaveUp(reason: String, tries: Int) -> CompanionNotice {

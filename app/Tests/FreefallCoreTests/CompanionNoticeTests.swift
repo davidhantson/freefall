@@ -2,6 +2,12 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct CompanionNoticeTests {
+    @Test func busyIsNotAnAudioRecognitionFailure() {
+        let notice = CompanionNotice.error(code: "audio_busy", message: "Task still working; say stop to interrupt")
+        #expect(notice.short == "Still working on the previous request")
+        let stream = CompanionNotice.error(code: "audio", message: "Live transcript unavailable; final recognition continues")
+        #expect(stream.short == "Speech recognition failed")
+    }
     @Test func shortLinesFitTheOverlayAndNeverCutAWord() {
         let long = "Task failed: ProviderError: HTTP 429 from generativelanguage.googleapis.com: RESOURCE_EXHAUSTED"
         let fit = CompanionNotice.fit(long)
@@ -16,7 +22,7 @@ import Testing
 
     @Test func everyErrorSaysWhatHappenedInFortyCharacters() {
         let long = String(repeating: "detail ", count: 30)
-        for code in ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock", "audio", "audio_busy",
+        for code in ["timeout", "stuck", "max_turns", "unverified", "no_effect", "instant", "insert", "agent_acting", "acting_lock", "audio", "audio_busy",
                      "audio_empty", "capture_start", "task", "error", "something_new"] {
             let n = CompanionNotice.error(code: code, message: long)
             #expect(n.short.count <= CompanionNotice.limit, "\(code): \(n.short)")
@@ -32,6 +38,23 @@ import Testing
         #expect(n.short == "The model refused the key" && n.full == key + ". Re-enter the key in Settings > Models.")
         let slow = "Task failed: ProviderError: the Codex turn took longer than 120 s, so it was stopped by Freefall"
         #expect(CompanionNotice.error(code: "task", message: slow).short == "The model took too long")
+    }
+
+    @Test func aRetypeStopSaysSoAndTheCardKeepsTheReason() {
+        let retype = "Stopped: the same text was typed in 2 turns in a row without finishing the task, so it was not typed a third time (the field may now hold it twice). Check the field."
+        let n = CompanionNotice.error(code: "stuck", message: retype)
+        #expect(n.short == "Typed the same text again, so I stopped" && n.short.count <= CompanionNotice.limit)
+        #expect(n.full == retype)
+        let other = "Stopped: the same actions kept repeating without progress"
+        #expect(CompanionNotice.error(code: "stuck", message: other).short == "Stuck on the same step, so I stopped")
+    }
+
+    @Test func aTaskWhoseClicksChangedNothingNeverReadsAsDone() {
+        // Public #1297: the brain's no_effect status.
+        let msg = "Not done: click 102 390 left changed nothing on screen, and done was written again with no change since, so the task was not done"
+        let n = CompanionNotice.error(code: "no_effect", message: msg)
+        #expect(n.short == "Nothing changed, so it is not done" && n.full == msg)
+        #expect(!n.short.lowercased().hasPrefix("done"))
     }
 
     /// A model failure says what to do next.
@@ -63,6 +86,18 @@ import Testing
         let g = CompanionNotice.gaveUp(reason: "Could not connect to the server.", tries: 5)
         #expect(g.short == "Can't reach the brain" && g.full.contains("after 5 tries") && g.full.contains("Settings > Brain"))
         #expect(CompanionNotice.reconnected.short == "Back online")
+    }
+
+    /// Public #3540: "Back online" keeps why the connection dropped, and only that.
+    @Test func backOnlineKeepsTheDropReason() {
+        let n = CompanionNotice.backOnline(after: "closed by the brain (1011): keepalive ping timeout")
+        #expect(n.short == "Back online")
+        #expect(n.full == "Freefall is connected to the brain again (it dropped: closed by the brain (1011): keepalive ping timeout)."
+            + " A task that was running when the connection dropped was stopped; ask again to run it.")
+        #expect(CompanionNotice.backOnline(after: "  ").full == CompanionNotice.reconnected.full)
+        #expect(!CompanionNotice.reconnected.full.contains("dropped:"))
+        let long = CompanionNotice.backOnline(after: "line one\nline two " + String(repeating: "x ", count: 200))
+        #expect(!long.full.contains("\n") && long.full.contains("line one line two"))
     }
 
     /// #1237: the label says which setting keeps Live off, whole, for every model.

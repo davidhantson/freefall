@@ -22,10 +22,59 @@ public enum OwnWindows {
     /// points), e.g. the overlay's pill, which turns mouse events on as soon
     /// as the pointer reaches it. Each `source` (the pill, the drawings)
     /// keeps its own list.
-    public static func setTakingClicks(_ rects: [CGRect], source: String = "pill") {
+    public static func setTakingClicks(_ rects: [CGRect], source: String = "pill", kind: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
         takingClicks[source] = rects
+        takingKinds[source] = kind ?? source
+    }
+
+    /// What each click-taking source is right now ("pill", "confirmation
+    /// pill", "answer card"), for a refusal that names the window.
+    private static var takingKinds: [String: String] = [:]
+    /// What each of Freefall's windows is, by window number ("command box",
+    /// "overlay", "draw layer").
+    private static var kinds: [Int: String] = [:]
+
+    public static func setKind(_ number: Int, _ kind: String) {
+        guard number > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        kinds[number] = kind
+    }
+
+    public static func kind(of number: Int) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return kinds[number]
+    }
+
+    /// The kind of the click-taking part of a Freefall window at a global
+    /// point, or nil when none is there.
+    public static func takingClicksKind(at p: CGPoint) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        for source in takingClicks.keys.sorted() where takingClicks[source]?.contains(where: { $0.contains(p) }) == true {
+            return takingKinds[source] ?? source
+        }
+        return nil
+    }
+
+    private static var yieldUntil = 0.0
+
+    /// Freefall is about to click: for a moment the status pill lets clicks
+    /// through, so it never blocks or takes Freefall's own. A confirmation
+    /// pill does not yield.
+    public static func yieldPill(for seconds: Double = 0.4) {
+        lock.lock()
+        defer { lock.unlock() }
+        yieldUntil = ProcessInfo.processInfo.systemUptime + seconds
+    }
+
+    public static var pillYields: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ProcessInfo.processInfo.systemUptime < yieldUntil
     }
 
     public static func snapshot() -> (clickThrough: Set<Int>, takingClicks: [CGRect]) {

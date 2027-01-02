@@ -105,10 +105,39 @@ enum Probe {
             + "events_posted=\(exec.postedCount)\(warped ? " (pointer changed while events were posted; check for user motion)" : "")")
     }
 
+    /// `freefall-client elements --app NAME --screen`: the table a whole-screen session
+    /// sends when NAME is the app its commands go to (ClientSession
+    /// refreshElements): the app's elements no other app's window covers
+    /// (ScreenTableFilter.uncovered over Apps.coveringWindows), on the main
+    /// display's frame. Freefall's own windows are left out, as the app
+    /// leaves them out. Reads only; prints the covering windows first.
+    static func screenElements(app name: String) {
+        let a = app(name)
+        let m = Displays.mapping(for: Displays.main)
+        let own = Set(NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == SessionLog.subsystem }
+            .map(\.processIdentifier)).union([ProcessInfo.processInfo.processIdentifier])
+        let windows = Apps.coveringWindows(excluding: own)
+        for w in windows {
+            print("cover pid=\(w.pid) layer=\(w.layer) at \(Int(w.rect.minX)),\(Int(w.rect.minY)) "
+                + "\(Int(w.rect.width))x\(Int(w.rect.height))")
+        }
+        let pid = a.processIdentifier
+        let (all, _) = ElementReader.table(of: a, mapping: m)
+        let (kept, _) = ElementReader.table(of: a, mapping: m, keep: { snap, info in
+            ScreenTableFilter.uncovered(snap, layer: info.layer, pid: pid, windows: windows)
+        })
+        print("frame \(m.shotW)x\(m.shotH): \(all.count) elements read, \(kept.count) not covered (sent)")
+        for e in kept.prefix(30) {
+            let i = e.info
+            let name = [i.title, i.label, i.placeholder, i.id].compactMap { $0 }.first ?? ""
+            print("#\(i.n ?? 0) \(i.role) \"\(name.prefix(40))\" @\(i.x + i.w / 2),\(i.y + i.h / 2)")
+        }
+    }
+
     /// The element table the client sends for the app (cropped app frame,
     /// like `freefall-client connect --target-app`), then element lines run against it
     /// (`press #2`, `type #1 "Jev"`) with the same re-check as a session.
-    static func elements(app name: String, lines: [String], mode: InputMode) {
+    static func elements(app name: String, lines: [String], mode: InputMode, json: Bool = false, reads: Int = 1) {
         let a = app(name)
         var d = Displays.main
         if let w = AXNode.application(pid: a.processIdentifier).allWindows.first?.frame {
@@ -116,6 +145,10 @@ enum Probe {
         }
         if let r = ScreenCapturer.appRegion(pid: a.processIdentifier, in: d) { d = r }
         let m = Displays.mapping(for: d)
+        if json {
+            dumpElements(of: a, mapping: m, reads: reads)
+            return
+        }
         let t0 = Date()
         var (entries, truncated) = ElementReader.table(of: a, mapping: m)
         let first = Date().timeIntervalSince(t0) * 1000
@@ -144,6 +177,37 @@ enum Probe {
             usleep(150_000)
         }
         exec.releaseAll()
+    }
+
+    struct ElementsDump: Encodable {
+        let frame: [Int]
+        let truncated: Bool
+        let elements: [AXElementInfo]
+        let table_ms: [Double]
+        let snapshot_ms: [Double]
+    }
+
+    /// `freefall-client elements --app NAME --json [--reads N]`: the rows exactly as the
+    /// client sends them in `ax.elements`, and the ms of each of N table reads
+    /// and N snapshot passes (every row re-read, as before acting). Reads
+    /// only; for comparing two builds (scripts/e2e/ax_table_diff.py).
+    static func dumpElements(of a: NSRunningApplication, mapping m: Mapping, reads: Int) {
+        var tableMs: [Double] = [], snapshotMs: [Double] = []
+        var last: (entries: [ElementEntry<AXNode>], truncated: Bool) = ([], false)
+        for _ in 0..<max(1, reads) {
+            let t0 = Date()
+            last = ElementReader.table(of: a, mapping: m)
+            tableMs.append(Date().timeIntervalSince(t0) * 1000)
+            let t1 = Date()
+            for e in last.entries { _ = ElementReader.snapshot(e.ref) }
+            snapshotMs.append(Date().timeIntervalSince(t1) * 1000)
+        }
+        let dump = ElementsDump(frame: [m.shotW, m.shotH], truncated: last.truncated, elements: last.entries.map(\.info),
+                                table_ms: tableMs, snapshot_ms: snapshotMs)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        guard let data = try? enc.encode(dump), let s = String(data: data, encoding: .utf8) else { fail("could not encode the table") }
+        print(s)
     }
 
     static func fmt(_ p: CGPoint) -> String { String(format: "%.1f,%.1f", p.x, p.y) }

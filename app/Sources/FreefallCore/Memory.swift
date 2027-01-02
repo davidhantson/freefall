@@ -1,6 +1,19 @@
 import Foundation
 
-/// A small local memory of the user's recent tasks and stated preferences.
+/// Only named controls and the effects read back by Freefall. No executable commands.
+public struct ControlExperience: Codable, Equatable, Sendable {
+    public struct Step: Codable, Equatable, Sendable {
+        public let role: String
+        public let label: String
+        public let changed: Bool
+    }
+    public let app: String
+    public let terms: String
+    public let steps: [Step]
+    public let verified: Bool
+}
+
+/// A small local memory of recent tasks, stated preferences and control observations.
 ///
 /// Stored only in `~/.freefall/memory.json` (folder 0700, file 0600). It
 /// leaves the Mac only inside the planner prompt sent to the model the user
@@ -20,8 +33,9 @@ public final class MemoryStore {
         public var version = 1
         public var tasks: [Entry] = []
         public var preferences: [Entry] = []
+        public var experiences: [ControlExperience]?
         public init() {}
-        public var isEmpty: Bool { tasks.isEmpty && preferences.isEmpty }
+        public var isEmpty: Bool { tasks.isEmpty && preferences.isEmpty && (experiences ?? []).isEmpty }
     }
 
     public static let maxTasks = 12
@@ -58,6 +72,17 @@ public final class MemoryStore {
             contents.preferences.insert(Entry(text: p, at: now), at: 0)
             contents.preferences = Array(contents.preferences.prefix(Self.maxPreferences))
         }
+        try? save()
+    }
+
+    /// Only attach evidence for a request this app actually retained. A clear
+    /// while a task is running removes that request as well.
+    public func record(_ experience: ControlExperience, for task: String) {
+        guard let title = Self.clean(task), title == task, contents.tasks.contains(where: { $0.text == title }),
+              (1...Self.maxTasks).contains(experience.steps.count),
+              Self.clean(experience.terms) == experience.terms, Self.clean(experience.app) == experience.app,
+              experience.steps.allSatisfy({ Self.clean($0.label) == $0.label }) else { return }
+        contents.experiences = Array(([experience] + (contents.experiences ?? [])).prefix(Self.maxTasks))
         try? save()
     }
 

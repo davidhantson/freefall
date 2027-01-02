@@ -19,9 +19,11 @@ import json
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from loopback_http import LoopbackHTTPServer
 
 from freefall.update import FEED_REPO as REPO  # the one place the feed repo is named
 
@@ -132,7 +134,9 @@ class FakeGitHub:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
+            # One request per connection so teardown can join all handlers
+            # without waiting for idle keep-alive clients.
+            protocol_version = "HTTP/1.0"
 
             def log_message(self, *a):  # quiet
                 pass
@@ -167,8 +171,10 @@ class FakeGitHub:
                 self.end_headers()
                 self.wfile.write(body)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
+        self.server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
+        # A timed-out client can leave a delayed response still writing.
+        # Finish it here so its diagnostics cannot enter the next test.
+        self.server.daemon_threads = False
         self.port = self.server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

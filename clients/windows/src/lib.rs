@@ -8,7 +8,8 @@
 //!   the bound process (pid plus creation time), composited on black; no
 //!   window, no frame ([`frame`], [`winlist`], `win::capture`).
 //! - accessibility: UI Automation, one cache request on the target's own
-//!   windows; password fields are never read ([`uia`], `win::ax`).
+//!   windows; password fields are never read, only listed by role and frame
+//!   and focused by element ([`uia`], `win::ax`).
 //! - input: UIA patterns (Invoke, Toggle, Select, Value, SetFocus) for
 //!   element lines and posted window messages for raw lines in background
 //!   mode, never moving the pointer ([`background`]); SendInput tagged with
@@ -25,6 +26,8 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod launch;
+pub mod layout;
 pub mod uia;
 pub mod winlist;
 
@@ -60,13 +63,9 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let a = match runner::cli_args() {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
+        Err(code) => return code,
     };
     let print = |line: String| println!("{line}");
     let result = if a.fake {
@@ -131,9 +130,25 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
-    let target = a.private.as_deref().map(win::find_target).transpose()?;
+    // Background and Drive open the app they are asked to share when it is
+    // not running yet (launch.rs); Dry run and Guide only look for it.
+    let windows_dir = launch::windows_dir(std::env::var_os("SystemRoot"));
+    let target = match a.private.as_deref() {
+        Some(name) => Some(launch::find_or_open(
+            name,
+            a.mode,
+            &windows_dir,
+            &mut |n: &str| win::find_target(n),
+            &mut win::find_folder_target,
+            &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
+            launch::OPEN_WAIT,
+            launch::OPEN_POLL,
+            &mut output,
+        )?),
+        None => None,
+    };
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
@@ -144,6 +159,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
+        window_changed: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -155,6 +171,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
+        window_changed: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }
@@ -187,7 +204,10 @@ mod tests {
         let refused = "cannot reach the brain: connection refused (os error 10061)".to_string();
         let explained = explain(refused.clone());
         assert!(explained.starts_with(&refused));
-        assert!(explained.contains("freefall-brain.cmd"), "{explained}");
+        assert!(
+            explained.contains("run freefall-brain in another terminal"),
+            "{explained}"
+        );
         assert!(explained.contains("--port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);

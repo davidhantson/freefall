@@ -56,6 +56,8 @@ public enum KeyCheck {
             return Route(vendor: "gemini", base: "https://generativelanguage.googleapis.com/v1beta", path: "/models",
                          headers: { ["x-goog-api-key": $0] })
         case "OpenRouter": return Route(vendor: "openrouter", base: "https://openrouter.ai/api/v1", path: "/key", headers: bearer)
+        // Ebi has no public key issuer. Only check the configured planner.
+        case "Ebi": return Route(vendor: "openai-compatible", base: "", path: "/models", headers: bearer)
         case "DeepSeek": return Route(vendor: "deepseek", base: "https://api.deepseek.com", path: "/models", headers: bearer)
         default: return nil
         }
@@ -97,6 +99,7 @@ public enum KeyCheck {
         guard !k.isEmpty, let r = route(provider) else { return .none }
         let custom = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        if custom.isEmpty && r.base.isEmpty { return .saveUnchecked }
         let isCustom = !custom.isEmpty && custom != r.base
         if isCustom && !brainAllows(baseURL: custom, allowCleartext: allowCleartext) { return .saveUnchecked }
         guard let url = URL(string: (isCustom ? custom : r.base) + r.path) else { return .saveUnchecked }

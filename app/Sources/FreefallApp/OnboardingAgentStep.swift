@@ -4,8 +4,60 @@ import SwiftUI
 
 /// Where a pasted key is: not checked yet, being checked, or the answer.
 enum KeyCheckPhase: Equatable {
-    case idle, checking
+    case idle, checking(UUID), saveFailed
     case done(KeyCheck.Verdict)
+}
+
+/// Editing invalidates the old verdict immediately. Give each submission its
+/// own identity because a user can edit a key and then paste the same text again.
+struct OnboardingKeyForm {
+    private(set) var draft = KeychainDraft()
+    private(set) var phase: KeyCheckPhase
+
+    init(phase: KeyCheckPhase = .idle) { self.phase = phase }
+
+    var value: String {
+        get { draft.value }
+        set {
+            guard newValue != draft.value else { return }
+            draft.value = newValue
+            phase = .idle
+        }
+    }
+
+    var checking: Bool {
+        if case .checking = phase { return true }
+        return false
+    }
+
+    mutating func beginReplacement() {
+        draft.beginReplacement()
+        phase = .idle
+    }
+
+    mutating func beginCheck() -> UUID? {
+        guard draft.canSave, !checking else { return nil }
+        let id = UUID()
+        phase = .checking(id)
+        return id
+    }
+
+    /// Returns true only when this draft was written to the Keychain.
+    mutating func finish(_ id: UUID, verdict: KeyCheck.Verdict, using persist: (String) -> Bool) -> Bool {
+        guard phase == .checking(id) else { return false }
+        guard verdict.saves else { phase = .done(verdict); return false }
+        return save(verdict, using: persist)
+    }
+
+    mutating func saveUnchecked(using persist: (String) -> Bool) -> Bool {
+        save(.notVerified, using: persist)
+    }
+
+    private mutating func save(_ verdict: KeyCheck.Verdict, using persist: (String) -> Bool) -> Bool {
+        let saved = draft.save(using: persist)
+        phase = saved ? .done(verdict) : .saveFailed
+        return saved
+    }
 }
 
 /// Step 1, Agent: accounts already signed in on this Mac first ("Use
@@ -14,7 +66,7 @@ enum KeyCheckPhase: Equatable {
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
-        ("OpenRouter", "OpenRouter"), ("DeepSeek", "DeepSeek"), ("Local", "Ollama"),
+        ("OpenRouter", "OpenRouter"), ("DeepSeek", "DeepSeek"), ("Ebi", "Ebi"), ("Local", "Ollama"),
     ]
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
@@ -34,10 +86,16 @@ extension OnboardingView {
     /// Who receives data with this provider, from the same rule as the
     /// disclosure (Live off, as it is during setup).
     func dataLine(_ provider: String) -> String {
-        let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider)
+        if provider == "Ebi" {
+            let names = state.recipients(includeLive: false)
+            return names.isEmpty ? "Ebi uses your configured inference and Open WebUI servers"
+                : "Data goes to \(Disclosure.list(names))"
+        }
+        let model = state.modelForProvider(provider)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
                                       openAIKey: state.keyIsSaved("OPENAI_API_KEY"),
-                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
+                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal,
+                                      brainURL: state.brainAddress)
         return r.isEmpty ? "Data stays on this Mac" : "Data goes to \(Disclosure.list(r))"
     }
 
@@ -45,8 +103,7 @@ extension OnboardingView {
         let before = state.provider
         state.chooseModel(name)  // restarts a running brain (Run onboarding again)
         if state.provider != before {
-            keyDraft = KeychainDraft()
-            keyCheck = .idle
+            keyForm = OnboardingKeyForm()
         }
     }
 
@@ -248,49 +305,62 @@ extension OnboardingView {
     @ViewBuilder var keyRow: some View {
         if let account = chosen.keyAccount {
             HStack(spacing: 10) {
-                if hasKey && !keyDraft.replacing {
-                    OBStatusTag(on: true, onText: keyCheck == .done(.notVerified) ? "Key saved, not verified" : "Key saved in Keychain")
-                    Button("Replace") { keyDraft.beginReplacement(); keyCheck = .idle }.buttonStyle(OBTextButton(accent: true))
+                if hasKey && !keyForm.draft.replacing {
+                    OBStatusTag(on: true, onText: keyForm.phase == .done(.notVerified) ? "Key saved, not verified" : "Key saved in Keychain")
+                    Button("Replace") { keyForm.beginReplacement() }.buttonStyle(OBTextButton(accent: true))
                         .obControl("Replace key", hint: "Paste a new \(chosen.name) key")
                 } else {
                     Group {
                         if isStatic {
                             OBFieldLook(text: "Paste your \(chosen.name) key", placeholder: true)
                         } else {
-                            SecureField("Paste your \(chosen.name) key", text: $keyDraft.value)
+                            SecureField("Paste your \(chosen.name) key", text: $keyForm.value)
                                 .textFieldStyle(.roundedBorder).font(.body)
                                 .onSubmit(checkAndSaveKey)
                         }
                     }
                     .obControl("\(chosen.name) API key", hint: "Checked with \(chosen.name), then saved to the login Keychain, never to a file. Return does this.")
-                    Button(keyCheck == .checking ? "Checking" : "Check and save", action: checkAndSaveKey)
+                    Button(keyForm.checking ? "Checking" : "Check and save", action: checkAndSaveKey)
                         .buttonStyle(OBSecondaryButton())
-                        .disabled(!keyDraft.canSave || keyCheck == .checking)
+                        .disabled(!keyForm.draft.canSave || keyForm.checking)
                         .obControl("Check and save key", hint: "Asks \(chosen.name) whether the key works (a free request, no screenshot), then saves it to the login Keychain")
                 }
             }
-            if case .done(let verdict) = keyCheck {
+            if case .done(let verdict) = keyForm.phase {
                 HStack(spacing: 10) {
                     Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(verdict.saves ? OB.ok : OB.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .obLabel(verdict.message)
-                    if (verdict == .unreachable || verdict == .refused) && keyDraft.canSave {
+                    if (verdict == .unreachable || verdict == .refused) && keyForm.draft.canSave {
                         Button("Save without checking") {
-                            saveKey()
-                            if hasKey { keyCheck = .done(.notVerified) }
+                            if keyForm.saveUnchecked(using: { KeychainStore.save($0, account: account) }) {
+                                state.keySaved(account: account)
+                            }
                         }
                         .buttonStyle(OBTextButton(accent: true))
                             .obControl("Save without checking", hint: "Saves the key to the login Keychain without asking \(chosen.name)")
                     }
                 }
             }
-            if keyDraft.saveFailed {
+            if keyForm.phase == .saveFailed {
                 Label("Could not save to Keychain. Try again.", systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(OB.ink)
             }
-            Text("Get one at \(chosen.keyHint). Kept as \(account) in your login Keychain.")
-                .font(.callout).foregroundStyle(OB.ink2)
+            if chosen.vendor == "anthropic" {
+                Text("Opening an app runs locally. Model tasks need a separate Anthropic API key, even with a Claude subscription.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                if let url = URL(string: "https://\(chosen.keyHint)") {
+                    Link("Get an Anthropic API key", destination: url)
+                }
+            }
+            if state.usesLocalVoice {
+                Text("Use your inference key here. Set the inference and Open WebUI addresses and the separate Open WebUI key in Settings > Models.")
+                    .font(.callout).foregroundStyle(OB.ink2)
+            } else {
+                Text("Get one at \(chosen.keyHint). Kept as \(account) in your login Keychain.")
+                    .font(.callout).foregroundStyle(OB.ink2)
+            }
         }
     }
 
@@ -301,7 +371,7 @@ extension OnboardingView {
                 if isStatic {
                     OBFieldLook(text: state.model, mono: true).frame(width: 220)
                 } else {
-                    TextField("Model", text: $state.model).font(.system(.body, design: .monospaced))
+                    TextField(ModelChoice.preselectedModel(provider: state.provider), text: $state.model).font(.system(.body, design: .monospaced))
                         .textFieldStyle(.roundedBorder).frame(width: 220)
                         .onSubmit { state.applyBrainSettings() }  // as in Settings: a running brain picks it up
                 }
@@ -314,25 +384,18 @@ extension OnboardingView {
     /// screenshot), then saves it. A refused key is not saved; with no answer
     /// the user may save it anyway.
     func checkAndSaveKey() {
-        guard chosen.keyAccount != nil, keyDraft.canSave, keyCheck != .checking else { return }
-        let provider = chosen.name, key = keyDraft.value
-        keyCheck = .checking
+        guard let account = chosen.keyAccount, let id = keyForm.beginCheck() else { return }
+        let provider = chosen.name, key = keyForm.value
         Task { @MainActor in
             // Where the brain will send this key: a custom base URL (a gateway) when one is set.
             let base = KeyCheck.vendor(provider: provider).flatMap { state.brainBaseURL(vendor: $0) }
-            let cleartext = ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
+            let cleartext = state.effectiveBrainEnvironment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
             let verdict = await KeyCheck.check(provider: provider, key: key, baseURL: base, allowCleartext: cleartext,
                                                send: Self.send)
-            guard state.provider == provider, keyDraft.value == key else { return }  // changed meanwhile
-            keyCheck = .done(verdict)
-            if verdict.saves { saveKey() }
-        }
-    }
-
-    func saveKey() {
-        guard let account = chosen.keyAccount else { return }
-        if keyDraft.save(using: { KeychainStore.save($0, account: account) }) {
-            state.keySaved(account: account)
+            guard state.provider == provider, keyForm.value == key else { return }
+            if keyForm.finish(id, verdict: verdict, using: { KeychainStore.save($0, account: account) }) {
+                state.keySaved(account: account)
+            }
         }
     }
 

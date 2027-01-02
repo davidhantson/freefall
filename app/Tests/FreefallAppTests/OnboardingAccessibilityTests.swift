@@ -58,7 +58,8 @@ func onboardingState() -> AppState {
 /// Renders one screen and returns what it gave VoiceOver. Yields the main
 /// actor first, so tests in other suites waiting on the main queue keep running.
 @MainActor
-func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibilityLog.Entry] {
+func spoken(_ step: OnboardingStep, _ state: AppState,
+            grants: [Bool] = [true, false, false]) async -> [OBAccessibilityLog.Entry] {
     try? await Task.sleep(nanoseconds: 2_000_000)
     _ = NSApplication.shared
     OBAccessibilityLog.entries = []
@@ -66,7 +67,7 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
     defer { OBAccessibilityLog.recording = false }
     var install = SpeechInstall()  // no brain is asked in tests
     for m in LocalSpeechModel.all { install.status(line: "\(m.id) missing") }
-    let r = ImageRenderer(content: OnboardingView(state: state, flow: .walked(to: step), previewGrants: [true, false, false],
+    let r = ImageRenderer(content: OnboardingView(state: state, flow: .walked(to: step), previewGrants: grants,
                                                   speechPreview: install)
         .environment(\.onboardingStatic, true))
     r.scale = 0.25  // only the view bodies matter here, not the pixels
@@ -79,17 +80,27 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 let expectedLabels: [OnboardingStep: [String]] = [
     .agent: ["Step 1 of 3: Agent", "Pick your agent", "See it work first: try scroll down", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Just looking? Use the Demo model", "Skip", "Continue"],
-    .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Freefall sends your screen",
-             "Share: Whole screen", "Share: Private mode: one app", "Back", "I understand"],
-    .permissions: ["Step 2 of 3: Permissions", "Let Freefall see, hear and act", "Accessibility: ", "Screen Recording: ",
-                   "Microphone: ", "Back", "Continue"],
+    .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Freefall sees your whole screen",
+             "Share: Whole screen", "Share: Private mode: one app", "Back", "Share whole screen & keep going"],
+    .permissions: ["Step 2 of 3: Permissions", "Let Freefall see, hear and act", "\(ControlPermission.name()): ", "Screen Recording: ",
+                   "Microphone: ", "Input Monitoring: ", "Back", "Continue"],
     .voice: ["Step 3 of 3: Voice", "Talk to it", "to talk, in any app", "Speech to text", "Download Parakeet v3",
-             "Cloud speech to text", "Also speak replies", "Reply voice: On this Mac", "Reply voice: OpenAI",
-             "Play a test reply", "Skip", "Continue"],
+             "Cloud speech to text", "Skip", "Continue"],
     .practice: ["Practice, optional", "Try it safely", "Show me", "Practice: ", "on your screen", "Mode: Background",
                 "Mode: Guide", "Press Escape twice to stop everything", "asks first", "to open Freefall from any app",
                 "Open Freefall at login", "Remember my recent tasks", "Back", "Done"],
 ]
+
+/// Freefall does not speak back in this version: no output-voice control on the Voice step.
+@MainActor
+@Test func theVoiceStepOffersNoSpokenReplies() async {
+    let state = onboardingState()
+    state.voiceOn = true  // even a saved "on" shows nothing
+    let labels = await spoken(.voice, state).map(\.label)
+    for gone in ["Also speak replies", "Reply voice", "Play a test reply"] {
+        #expect(!labels.contains { $0.contains(gone) }, "still labelled \"\(gone)\"")
+    }
+}
 
 @MainActor
 @Test func everyOnboardingScreenGivesVoiceOverLabelsAndHints() async {
@@ -138,9 +149,33 @@ let expectedLabels: [OnboardingStep: [String]] = [
     #expect(!labels.contains("Use ChatGPT"))
     #expect(labels.contains("No signed-in agent found on this Mac. Set one up below."))
     #expect(labels.contains("OpenAI API key") && labels.contains("Check and save key"))
-    // A Claude sign-in leads to an Anthropic key, never to the Claude plan.
+    // A subscription alone leaves manual setup open.
     state.agentAccounts = [.codex: .missing, .claude: .signedIn, .antigravity: .missing]
     labels = await spoken(.agent, state).map(\.label)
-    #expect(labels.contains("Add Anthropic key"))
+    #expect(!labels.contains("Add Anthropic key"))
+    #expect(labels.contains("OpenAI API key"))
     #expect(!labels.contains { $0.hasPrefix("Use Claude") })
+}
+
+/// Public #1582: the hint of the control-permission button says where the
+/// link leads on this macOS, not always Privacy & Security > Accessibility.
+@MainActor
+@Test func theControlPermissionHintNamesThePageTheLinkOpens() async {
+    let entries = await spoken(.permissions, onboardingState(), grants: [false, false, false])
+    let control = entries.first { $0.label == "Open System Settings for \(ControlPermission.name())" }
+    #expect(control?.hint == ControlPermission.settingsHint())
+}
+
+@MainActor
+@Test func onboardingShareStepReflectsPrivateModeButtonAndWholeScreenDefault() async {
+    let state = onboardingState()
+    #expect(state.captureMode == .screen)
+    let wholeLabels = await spoken(.share, state).map(\.label)
+    #expect(wholeLabels.contains("Share whole screen & keep going"))
+    #expect(wholeLabels.contains { $0.contains("not just one page or window") && $0.contains("gpt-6-luna") })
+
+    state.captureMode = .app
+    state.privateApp = "Safari"
+    let privateLabels = await spoken(.share, state).map(\.label)
+    #expect(privateLabels.contains("Share this app & keep going"))
 }

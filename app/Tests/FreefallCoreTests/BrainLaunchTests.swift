@@ -4,6 +4,28 @@ import Testing
 
 @Suite struct BrainLaunchTests {
     static let fake = "sk-or-v1-" + String(repeating: "x", count: 16)  // synthetic, built at runtime
+    @Test func ebiSettingsArePersistentLaunchInputs() {
+        let config = BrainLaunch.EbiSettings(plannerURL: "http://model.test/v1",
+                                             webUIURL: "https://voice.test")
+        let env = config.environment(turnModelDirectory: "/models")
+        #expect(BrainLaunch.spec(provider: "Ebi", model: "") == "openai-compatible:muse-glimmer-1.5-30b")
+        #expect(env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] == "http://model.test/v1")
+        #expect(env["FREEFALL_OPEN_WEBUI_BASE_URL"] == "https://voice.test")
+        #expect(env["FREEFALL_NELF_BASE_URL"] == nil)
+        #expect(env["FREEFALL_STT"] == "open-webui:whisper-large-v3-turbo")
+        #expect(env["FREEFALL_LOCAL_VOICE_NORMALIZE"] == "0")
+        #expect(env["FREEFALL_STT_LANGUAGE"] == "auto")
+        #expect(env["FREEFALL_AX_FAST_PATH"] == "1")
+        #expect(env["FREEFALL_PLANNER_PROFILE"] == "high")
+        #expect(env["FREEFALL_LOCAL_VOICE_TURN_MODEL_DIR"] == "/models")
+        #expect(!env.keys.contains { $0.hasSuffix("_API_KEY") })
+        #expect(BrainLaunch.everyKeyAccount(stored: []).contains("OPEN_WEBUI_API_KEY"))
+        #expect(BrainLaunch.everyKeyAccount(stored: []).contains("OPENAI_COMPATIBLE_API_KEY"))
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Ebi", liveProvider: "gemini-live:example") ==
+                ["OPENAI_COMPATIBLE_API_KEY", "OPEN_WEBUI_API_KEY"])
+        #expect(!BrainLaunch.brainKeyAccounts(provider: "Local", liveProvider: "").contains("NELF_API_KEY"))
+    }
+
     @Test func providerSpecUsesModelOrDefault() {
         #expect(BrainLaunch.spec(provider: "OpenRouter", model: "google/gemini-3.1-flash-lite") == "openrouter:google/gemini-3.1-flash-lite")
         #expect(BrainLaunch.spec(provider: "Anthropic", model: "  ") == "anthropic:claude-haiku-5-5")
@@ -11,7 +33,7 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                            "DEEPSEEK_API_KEY"])
+                                            "DEEPSEEK_API_KEY", "OPENAI_COMPATIBLE_API_KEY", "OPEN_WEBUI_API_KEY"])
         #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
@@ -222,5 +244,20 @@ import Testing
         #expect(BrainLaunch.explain(logTail: "PermissionError: ~/.freefall must be private (0700)", port: 1).contains("chmod 700"))
         #expect(BrainLaunch.explain(logTail: "boom\nValueError: bad provider\n\n", port: 1) == "The brain stopped: ValueError: bad provider")
         #expect(BrainLaunch.explain(logTail: "", port: 1).contains("brain.log"))
+    }
+
+    /// The brain's Drive refusal for a client that did not start it (public #2862).
+    @Test func driveRefusalIsRecognizedFromTheCloseReason() {
+        let payload = "drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config"
+        #expect(BrainLaunch.isDriveRefusal("closed by the brain (1008): \(payload)"))
+        #expect(BrainLaunch.isDriveRefusal("closed (1008): \(payload)"))
+        #expect(!BrainLaunch.isDriveRefusal("closed by the brain (1008): invalid session.create or missing consent"))
+        #expect(!BrainLaunch.isDriveRefusal("closed (1008): invalid session.create or missing consent"))
+        #expect(!BrainLaunch.isDriveRefusal("closed by the brain (1000): \(payload)"))
+        #expect(!BrainLaunch.isDriveRefusal("Drive requires Input Monitoring"))
+        #expect(!BrainLaunch.isDriveRefusal("closed by the brain (1006)"))
+        #expect(!BrainLaunch.isDriveRefusal("closed (1006)"))
+        #expect(BrainLaunch.driveRefusedNote.contains("Start the brain automatically"))
+        #expect(BrainLaunch.driveRefusedNote.contains("drive_allowed = true"))
     }
 }

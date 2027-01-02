@@ -160,6 +160,15 @@ fn client_payloads_fit_the_spec() {
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
+            ax_focus: Some(brain::AxFocus {
+                role: "field".into(),
+                title: "Text editor".into(),
+                context: None,
+                after_cmd: Some("c_1".into()),
+                bundle: None,
+            }),
+            frames_held: Some("the window is minimized or on another desktop".into()),
+            frames_held_since: Some(3.5),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -185,9 +194,17 @@ fn client_payloads_fit_the_spec() {
             table: "t1".into(),
             frame_seq: 1,
             frame: [10, 10],
+            app: Some("Notes".into()),
+            covered: Some(vec![1]),
             elements: Some(els.clone()),
             truncated: Some(true),
             unchanged: None,
+            offscreen: Some(vec![AxElement {
+                n: None,
+                ..els[0].clone()
+            }]),
+            read_t: Some(3.5),
+            menu_bar: Some(vec!["File".into(), "Edit".into(), "View".into()]),
         },
     );
     keys_fit(
@@ -195,9 +212,11 @@ fn client_payloads_fit_the_spec() {
         "AXResult",
         &AxResult {
             query_id: "q".into(),
-            app: None,
+            app: Some("FixtureApp".into()),
             elements: els,
+            windows: Some(vec![[0, 0, 10, 10]]),
             frame: Some([10, 10]),
+            table: Some("e2".into()),
         },
     );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));

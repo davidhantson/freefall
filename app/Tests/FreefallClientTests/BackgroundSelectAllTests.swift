@@ -33,6 +33,7 @@ import Testing
         ex.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
         ex.performOpen = { _, _ in nil }
         ex.runningPID = { _ in 42 }
+        ex.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         _ = ex.execute(.open(target: "FixtureApp"), mapping: nil)  // route plain type to the stub pid
         ex.axTypeSettleTimeout = 0
         return ex
@@ -101,7 +102,8 @@ import Testing
         field = input.field()
         field.set = { attr, _ in input.writes.append(attr); return true }
         _ = ex.selectAll(field: field, pid: 42, planned: []) { _ in true }
-        #expect(ex.execute(.type(text: "新月"), mapping: nil).error == "replacement_unverified")
+        let out = ex.execute(.type(text: "新月"), mapping: nil)
+        #expect(out.error == "replacement_unverified" && out.via == "ax-insert")  // written, not confirmed
         #expect(input.writes.count == 1 && ex.postedCount == 0)
     }
 
